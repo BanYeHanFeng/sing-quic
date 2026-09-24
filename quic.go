@@ -17,6 +17,7 @@ import (
 )
 
 type QUICOptions struct {
+	DisableGSO              bool
 	IdleTimeout             time.Duration
 	KeepAlivePeriod         time.Duration
 	StreamReceiveWindow     uint64
@@ -60,6 +61,7 @@ type EarlyListener interface {
 }
 
 func ApplyQUICOptions(quicConfig *quic.Config, options QUICOptions) {
+	quicConfig.DisableGSO = quicConfig.DisableGSO || options.DisableGSO
 	if options.StreamReceiveWindow != 0 {
 		quicConfig.InitialStreamReceiveWindow = options.StreamReceiveWindow
 		quicConfig.MaxStreamReceiveWindow = options.StreamReceiveWindow
@@ -305,6 +307,7 @@ func DialTransport(ctx context.Context, conn net.PacketConn, remoteAddr net.Addr
 }
 
 func Dial(ctx context.Context, conn net.Conn, config aTLS.Config, quicConfig *quic.Config, codec quic.PacketCodec) (*quic.Conn, error) {
+	quicConfig = ConfigWithGSO(quicConfig, conn)
 	conn = withSyscallConn(conn)
 	quicConfig = quicConfigWithHandshakeTimeout(quicConfig, config.HandshakeTimeout())
 	if quicTLSConfig, isQUICConfig := config.(Config); isQUICConfig {
@@ -320,6 +323,7 @@ func Dial(ctx context.Context, conn net.Conn, config aTLS.Config, quicConfig *qu
 }
 
 func DialEarly(ctx context.Context, conn net.Conn, config aTLS.Config, quicConfig *quic.Config, codec quic.PacketCodec) (*quic.Conn, error) {
+	quicConfig = ConfigWithGSO(quicConfig, conn)
 	conn = withSyscallConn(conn)
 	quicConfig = quicConfigWithHandshakeTimeout(quicConfig, config.HandshakeTimeout())
 	if quicTLSConfig, isQUICConfig := config.(Config); isQUICConfig {
@@ -335,6 +339,7 @@ func DialEarly(ctx context.Context, conn net.Conn, config aTLS.Config, quicConfi
 }
 
 func CreateTransport(conn net.Conn, quicConnPtr **quic.Conn, config aTLS.Config, quicConfig *quic.Config, codec quic.PacketCodec) (http.RoundTripper, error) {
+	quicConfig = ConfigWithGSO(quicConfig, conn)
 	conn = withSyscallConn(conn)
 	handshakeTimeout := config.HandshakeTimeout()
 	quicConfig = quicConfigWithHandshakeTimeout(quicConfig, handshakeTimeout)
@@ -367,6 +372,7 @@ func CreateTransport(conn net.Conn, quicConnPtr **quic.Conn, config aTLS.Config,
 }
 
 func CreatePacketTransport(conn net.PacketConn, remoteAddr net.Addr, quicConnPtr **quic.Conn, config aTLS.Config, quicConfig *quic.Config, codec quic.PacketCodec) (http.RoundTripper, error) {
+	quicConfig = ConfigWithGSO(quicConfig, conn)
 	conn = withSyscallPacketConn(conn)
 	handshakeTimeout := config.HandshakeTimeout()
 	quicConfig = quicConfigWithHandshakeTimeout(quicConfig, handshakeTimeout)
@@ -416,6 +422,7 @@ func newServerTransport(conn net.PacketConn, options ListenOptions) (*quic.Trans
 }
 
 func Listen(conn net.PacketConn, config aTLS.ServerConfig, quicConfig *quic.Config, options ListenOptions) (Listener, error) {
+	quicConfig = ConfigWithGSO(quicConfig, conn)
 	conn = withSyscallPacketConn(conn)
 	quicConfig = quicConfigWithHandshakeTimeout(quicConfig, config.HandshakeTimeout())
 	if quicTLSConfig, isQUICConfig := config.(ServerConfig); isQUICConfig {
@@ -441,6 +448,7 @@ func Listen(conn net.PacketConn, config aTLS.ServerConfig, quicConfig *quic.Conf
 }
 
 func ListenEarly(conn net.PacketConn, config aTLS.ServerConfig, quicConfig *quic.Config, options ListenOptions) (EarlyListener, error) {
+	quicConfig = ConfigWithGSO(quicConfig, conn)
 	conn = withSyscallPacketConn(conn)
 	quicConfig = quicConfigWithHandshakeTimeout(quicConfig, config.HandshakeTimeout())
 	if quicTLSConfig, isQUICConfig := config.(ServerConfig); isQUICConfig {
@@ -490,4 +498,19 @@ func ContextWithKeepSession(ctx context.Context) context.Context {
 func KeepSessionFromContext(ctx context.Context) bool {
 	keep, _ := ctx.Value((*keepSessionKey)(nil)).(bool)
 	return keep
+}
+
+// ConfigWithGSO applies a connection or dialer's GSO restriction without
+// mutating a configuration that may be shared by other connections.
+func ConfigWithGSO(config *quic.Config, conn any) *quic.Config {
+	if !N.IsGSODisabled(conn) || config != nil && config.DisableGSO {
+		return config
+	}
+	if config == nil {
+		config = &quic.Config{}
+	} else {
+		config = config.Clone()
+	}
+	config.DisableGSO = true
+	return config
 }
