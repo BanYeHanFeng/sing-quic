@@ -345,11 +345,16 @@ func CreateTransport(conn net.Conn, quicConnPtr **quic.Conn, config aTLS.Config,
 	if err != nil {
 		return nil, err
 	}
+	var serverName string
+	if tlsConfig != nil {
+		serverName = tlsConfig.ServerName
+	}
 	packetConn := quic.WrapConnected(conn)
 	return &http3.Transport{
 		TLSClientConfig: tlsConfig,
 		QUICConfig:      quicConfig,
 		Dial: func(ctx context.Context, addr string, tlsCfg *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
+			tlsCfg.ServerName = serverName
 			cfg = quicConfigWithHandshakeTimeout(cfg, handshakeTimeout)
 			quicConn, err := DialTransport(ctx, packetConn, conn.RemoteAddr(), tlsCfg, cfg, codec, true)
 			if err != nil {
@@ -372,10 +377,15 @@ func CreatePacketTransport(conn net.PacketConn, remoteAddr net.Addr, quicConnPtr
 	if err != nil {
 		return nil, err
 	}
+	var serverName string
+	if tlsConfig != nil {
+		serverName = tlsConfig.ServerName
+	}
 	return &http3.Transport{
 		TLSClientConfig: tlsConfig,
 		QUICConfig:      quicConfig,
 		Dial: func(ctx context.Context, addr string, tlsCfg *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
+			tlsCfg.ServerName = serverName
 			cfg = quicConfigWithHandshakeTimeout(cfg, handshakeTimeout)
 			quicConn, err := DialTransport(ctx, conn, remoteAddr, tlsCfg, cfg, codec, true)
 			if err != nil {
