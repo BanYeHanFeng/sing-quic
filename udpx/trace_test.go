@@ -253,3 +253,49 @@ func TestTraceCapacityLimit(t *testing.T) {
 		t.Fatal("the trace dropped no event")
 	}
 }
+
+// 拥塞状态只在真正变化时记录，否则每个发送步都会写一条 old == new 的噪音。
+func TestTraceCongestionStateOnlyOnChange(t *testing.T) {
+	dir := t.TempDir()
+	client, server, listener := testSetup(t, Options{Trace: TraceOptions{Dir: dir}}, Options{})
+	ctx := testContext(t, 10*time.Second)
+	stream, err := client.OpenStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted, err := server.AcceptStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := testPayload(64 * 1024)
+	_, err = stream.Write(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readAll(t, accepted, len(payload))
+	_ = stream.Close()
+	_ = accepted.Close()
+	_ = client.CloseWithError(nil)
+	_ = server.CloseWithError(nil)
+	_ = listener.Close()
+
+	_, records := readTrace(t, dir, "client")
+	count := 0
+	for _, record := range records {
+		if record.Name != "recovery:congestion_state_updated" {
+			continue
+		}
+		var state traceCongestionState
+		err = json.Unmarshal(record.Data, &state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		count++
+		if state.Old == state.New {
+			t.Fatalf("the congestion state was recorded twice as %q", state.New)
+		}
+	}
+	if count == 0 {
+		t.Fatal("the trace has no congestion state event")
+	}
+}

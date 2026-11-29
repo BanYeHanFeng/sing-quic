@@ -271,14 +271,11 @@ func (s *sender) recordMetrics() {
 		CongestionWindowGain: state.CongestionWindowGain,
 		AtFullBandwidth:      state.IsAtFullBandwidth,
 	})
-	if state.Mode == s.ccMode {
-		return
-	}
 	s.recordCongestionState(state.Mode)
 }
 
 func (s *sender) recordCongestionState(mode string) {
-	if s.conn.tracer == nil {
+	if s.conn.tracer == nil || mode == s.ccMode {
 		return
 	}
 	s.conn.tracer.record("recovery:congestion_state_updated", traceCongestionState{
