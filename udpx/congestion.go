@@ -4,7 +4,7 @@ import (
 	"github.com/sagernet/sing-quic/udpx/internal/congestion"
 )
 
-const initialCongestionWindowPackets = 128
+const initialCongestionWindowPackets = 32
 
 func newCongestionController() congestion.Controller {
 	return congestion.NewBbrController(

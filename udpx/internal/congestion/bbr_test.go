@@ -180,7 +180,7 @@ func TestBbrProbeRttEndsWithoutADrain(t *testing.T) {
 	}
 }
 
-func TestBbrProbeRttSkippedWhileLosing(t *testing.T) {
+func TestBbrProbeRttNotBlockedByLoss(t *testing.T) {
 	simulation := newBBRSimulation()
 	simulation.send(100)
 	settle := func(count int, lost int) {
@@ -203,7 +203,54 @@ func TestBbrProbeRttSkippedWhileLosing(t *testing.T) {
 	settle(1, 0)
 	simulation.now = simulation.now.Add(minRttExpiry + time.Second)
 	settle(1, 1)
-	if mode := simulation.controller.(*bbrSender).mode; mode == bbrModeProbeRtt {
-		t.Fatal("probe_rtt entered on a round that lost packets")
+	if mode := simulation.controller.(*bbrSender).mode; mode != bbrModeProbeRtt {
+		t.Fatalf("mode %s after the minimum rtt expired on a round that lost packets", mode)
+	}
+}
+
+func TestBbrMinRttDropsAcknowledgementDelay(t *testing.T) {
+	simulation := newBBRSimulation()
+	simulation.send(1)
+	packet := simulation.sent[0]
+	packet.AckDelay = 5 * time.Millisecond
+	simulation.now = simulation.now.Add(14 * time.Millisecond)
+	simulation.controller.OnCongestionEvent(simulation.inFlight, simulation.now, []AckedPacketInfo{packet}, nil)
+	if minRtt := simulation.controller.(*bbrSender).minRtt; minRtt != 9*time.Millisecond {
+		t.Fatalf("min rtt %v", minRtt)
+	}
+}
+
+func TestBbrMinRttIgnoresPaddingDelay(t *testing.T) {
+	simulation := newBBRSimulation()
+	simulation.send(1)
+	packet := simulation.sent[0]
+	packet.AckDelay = 20 * time.Millisecond
+	simulation.now = simulation.now.Add(14 * time.Millisecond)
+	simulation.controller.OnCongestionEvent(simulation.inFlight, simulation.now, []AckedPacketInfo{packet}, nil)
+	if minRtt := simulation.controller.(*bbrSender).minRtt; minRtt != 14*time.Millisecond {
+		t.Fatalf("min rtt %v", minRtt)
+	}
+}
+
+func TestBbrAckAggregationBoundedByBdp(t *testing.T) {
+	simulation := newBBRSimulation()
+	sender := simulation.controller.(*bbrSender)
+	for round := 0; round < 20; round++ {
+		simulation.send(32)
+		simulation.acknowledge()
+	}
+	sender.sampler.maxAckHeightTracker.maxAckHeightFilter.update(extraAckedEvent{
+		extraAcked: 1 << 30,
+		bytesAcked: 1 << 30,
+		timeDelta:  time.Millisecond,
+	}, sender.roundTripCount)
+	if maxAck := sender.sampler.maxAckHeight(); maxAck <= sender.getTargetCongestionWindow(1) {
+		t.Fatalf("ack aggregation of %d was not large enough to test the bound", maxAck)
+	}
+	simulation.send(32)
+	simulation.acknowledge()
+	target := sender.getTargetCongestionWindow(sender.congestionWindowGain) + sender.getTargetCongestionWindow(1)
+	if window := sender.congestionWindow; window > target {
+		t.Fatalf("window of %d above %d with an unbounded ack aggregation", window, target)
 	}
 }

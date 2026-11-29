@@ -17,6 +17,7 @@ type SendState struct {
 type AckedPacketInfo struct {
 	SendState
 	TimeSent     time.Time
+	AckDelay     time.Duration
 	BytesAcked   ByteCount
 	PacketNumber PacketNumber
 }

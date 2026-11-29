@@ -107,11 +107,11 @@ func TestAckDelayFollowsRTT(t *testing.T) {
 	if delay := s.ackDelay(); delay != maxAckDelay {
 		t.Fatalf("%v before a sample", delay)
 	}
-	s.rtt.sample(400 * time.Millisecond)
+	s.rtt.sample(400*time.Millisecond, 0)
 	if delay := s.ackDelay(); delay != 50*time.Millisecond && delay != maxAckDelay {
 		t.Fatalf("%v at 400ms", delay)
 	}
-	s.rtt.sample(8 * time.Millisecond)
+	s.rtt.sample(8*time.Millisecond, 0)
 	if delay := s.ackDelay(); delay < minAckDelay || delay > maxAckDelay {
 		t.Fatalf("%v at 8ms", delay)
 	}
@@ -122,14 +122,14 @@ func TestRTTEstimator(t *testing.T) {
 	if estimator.rto() != initialRTT {
 		t.Fatalf("initial rto %v", estimator.rto())
 	}
-	estimator.sample(100 * time.Millisecond)
+	estimator.sample(100*time.Millisecond, 0)
 	if estimator.smoothed != 100*time.Millisecond {
 		t.Fatalf("smoothed %v", estimator.smoothed)
 	}
 	if estimated := estimator.rto(); estimated < 100*time.Millisecond {
 		t.Fatalf("rto %v", estimated)
 	}
-	estimator.sample(200 * time.Millisecond)
+	estimator.sample(200*time.Millisecond, 0)
 	if estimator.latest != 200*time.Millisecond || estimator.min != 100*time.Millisecond {
 		t.Fatalf("latest %v min %v", estimator.latest, estimator.min)
 	}
@@ -141,12 +141,33 @@ func TestRTTEstimator(t *testing.T) {
 	}
 }
 
+func TestRTTEstimatorKeepsMinimumWithoutPadding(t *testing.T) {
+	var estimator rttEstimator
+	estimator.sample(3*time.Millisecond, 4*time.Millisecond)
+	if estimator.min != 3*time.Millisecond || estimator.latest != 3*time.Millisecond {
+		t.Fatalf("min %v latest %v", estimator.min, estimator.latest)
+	}
+	if estimator.smoothed != 3*time.Millisecond {
+		t.Fatalf("smoothed %v", estimator.smoothed)
+	}
+	estimator.sample(20*time.Millisecond, 4*time.Millisecond)
+	if estimator.min != 3*time.Millisecond {
+		t.Fatalf("min %v", estimator.min)
+	}
+	if estimator.smoothed <= 3*time.Millisecond || estimator.smoothed >= 20*time.Millisecond {
+		t.Fatalf("smoothed %v after an acknowledgement delay", estimator.smoothed)
+	}
+	if estimator.latest != 20*time.Millisecond {
+		t.Fatalf("latest %v", estimator.latest)
+	}
+}
+
 func TestLossDelayNeverZero(t *testing.T) {
 	if delay := lossDelay(rttEstimator{}); delay < timerGranularity {
 		t.Fatalf("loss delay %v", delay)
 	}
 	var estimator rttEstimator
-	estimator.sample(time.Millisecond)
+	estimator.sample(time.Millisecond, 0)
 	if delay := lossDelay(estimator); delay < maxAckDelay {
 		t.Fatalf("loss delay %v", delay)
 	}

@@ -212,11 +212,16 @@ type rttEstimator struct {
 	sampled  bool
 }
 
-func (e *rttEstimator) sample(latest time.Duration) {
-	if latest < 0 {
-		latest = 0
+// sample 按 RFC 9002 修正 ack_delay：只有往返时间明显长于最小 RTT 时才扣减，
+// 否则低延迟链路会把样本扣成 0，最小 RTT 从此失去意义。
+func (e *rttEstimator) sample(latest, ackDelay time.Duration) {
+	if latest <= 0 {
+		latest = time.Microsecond
 	}
 	e.latest = latest
+	if ackDelay > maxAckDelay {
+		ackDelay = maxAckDelay
+	}
 	if !e.sampled {
 		e.sampled = true
 		e.smoothed = latest
@@ -226,6 +231,9 @@ func (e *rttEstimator) sample(latest time.Duration) {
 	}
 	if latest < e.min {
 		e.min = latest
+	}
+	if latest >= e.min+ackDelay {
+		latest -= ackDelay
 	}
 	difference := e.smoothed - latest
 	if difference < 0 {
