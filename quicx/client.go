@@ -2,6 +2,7 @@ package quicx
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"strconv"
@@ -17,6 +18,9 @@ import (
 	N "github.com/sagernet/sing/common/network"
 	"golang.org/x/sync/singleflight"
 )
+
+// errSessionSuperseded 表示握手期间网络已经变化：这条会话建立在旧接口上，调用方应当重试。
+var errSessionSuperseded = E.New("session superseded by network change")
 
 type ClientOptions struct {
 	Context       context.Context
@@ -79,30 +83,35 @@ func NewClient(options ClientOptions) (*Client, error) {
 }
 
 func (c *Client) getSession(ctx context.Context) (*session, error) {
-	c.access.Lock()
-	if c.closed {
-		c.access.Unlock()
-		return nil, os.ErrClosed
-	}
-	current := c.session
-	generation := c.generation
-	c.access.Unlock()
-	if current != nil && current.live() {
-		return current, nil
-	}
-	result := c.dialGroup.DoChan(strconv.FormatUint(generation, 10), func() (any, error) {
-		return c.dialSession(generation)
-	})
-	select {
-	case outcome := <-result:
-		if outcome.Err != nil {
-			return nil, outcome.Err
+	for {
+		c.access.Lock()
+		if c.closed {
+			c.access.Unlock()
+			return nil, os.ErrClosed
 		}
-		return outcome.Val.(*session), nil
-	case <-ctx.Done():
-		return nil, context.Cause(ctx)
-	case <-c.ctx.Done():
-		return nil, context.Cause(c.ctx)
+		current := c.session
+		generation := c.generation
+		c.access.Unlock()
+		if current != nil && current.live() {
+			return current, nil
+		}
+		result := c.dialGroup.DoChan(strconv.FormatUint(generation, 10), func() (any, error) {
+			return c.dialSession(generation)
+		})
+		select {
+		case outcome := <-result:
+			if outcome.Err != nil {
+				if errors.Is(outcome.Err, errSessionSuperseded) {
+					continue
+				}
+				return nil, outcome.Err
+			}
+			return outcome.Val.(*session), nil
+		case <-ctx.Done():
+			return nil, context.Cause(ctx)
+		case <-c.ctx.Done():
+			return nil, context.Cause(c.ctx)
+		}
 	}
 }
 
@@ -135,12 +144,13 @@ func (c *Client) dialSession(generation uint64) (*session, error) {
 	}
 	c.access.Unlock()
 	if stale {
-		closeErr := net.ErrClosed
+		// 网络在握手期间发生变化：这条会话建立在旧接口上，丢弃后交给调用方重新握手。
 		if closed {
-			closeErr = os.ErrClosed
+			current.closeWithError(os.ErrClosed)
+			return nil, os.ErrClosed
 		}
-		current.closeWithError(closeErr)
-		return nil, closeErr
+		current.closeWithError(net.ErrClosed)
+		return nil, errSessionSuperseded
 	}
 	return current, nil
 }

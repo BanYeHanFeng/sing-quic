@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -91,12 +92,41 @@ func (d testDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (
 	return listenConfig.ListenPacket(ctx, "udp", "")
 }
 
+// gatedDialer 卡住第一次拨号，直到 release 关闭，用来把网络变化切进握手过程。
+type gatedDialer struct {
+	server  M.Socksaddr
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (d *gatedDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	d.once.Do(func() { close(d.started) })
+	select {
+	case <-d.release:
+	case <-ctx.Done():
+		return nil, context.Cause(ctx)
+	}
+	var dialer net.Dialer
+	return dialer.DialContext(ctx, "udp", d.server.String())
+}
+
+func (d *gatedDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	var listenConfig net.ListenConfig
+	return listenConfig.ListenPacket(ctx, "udp", "")
+}
+
 func testSetup(t *testing.T, password string) (*Client, *testHandler) {
 	t.Helper()
-	return testSetupTrace(t, password, "")
+	return testSetupDialer(t, password, "", nil)
 }
 
 func testSetupTrace(t *testing.T, password string, traceDir string) (*Client, *testHandler) {
+	t.Helper()
+	return testSetupDialer(t, password, traceDir, nil)
+}
+
+func testSetupDialer(t *testing.T, password string, traceDir string, newDialer func(M.Socksaddr) N.Dialer) (*Client, *testHandler) {
 	t.Helper()
 	ctx := testContext(t, 20*time.Second)
 	handler := newTestHandler()
@@ -120,10 +150,15 @@ func testSetupTrace(t *testing.T, password string, traceDir string) (*Client, *t
 		_ = service.Close()
 	})
 	service.UpdateUsers([]int{0}, []string{password})
+	server := M.SocksaddrFromNet(listenerConn.LocalAddr())
+	clientDialer := N.Dialer(testDialer{server: server})
+	if newDialer != nil {
+		clientDialer = newDialer(server)
+	}
 	client, err := NewClient(ClientOptions{
 		Context:       ctx,
-		Dialer:        testDialer{server: M.SocksaddrFromNet(listenerConn.LocalAddr())},
-		ServerAddress: M.SocksaddrFromNet(listenerConn.LocalAddr()),
+		Dialer:        clientDialer,
+		ServerAddress: server,
 		Password:      password,
 		Trace:         TraceOptions{Path: traceDir},
 	})
@@ -141,6 +176,45 @@ func testContext(t *testing.T, timeout time.Duration) context.Context {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	t.Cleanup(cancel)
 	return ctx
+}
+
+// 握手期间网络发生变化时，旧会话作废，但调用方应当用新会话重试而不是收到关闭错误。
+func TestClientRetriesDialAfterNetworkChange(t *testing.T) {
+	ctx := testContext(t, 20*time.Second)
+	dialer := &gatedDialer{started: make(chan struct{}), release: make(chan struct{})}
+	client, handler := testSetupDialer(t, "password", "", func(server M.Socksaddr) N.Dialer {
+		dialer.server = server
+		return dialer
+	})
+	dialed := make(chan net.Conn, 1)
+	dialFailed := make(chan error, 1)
+	go func() {
+		conn, err := client.DialConn(ctx, M.ParseSocksaddr("example.com:80"))
+		if err != nil {
+			dialFailed <- err
+			return
+		}
+		dialed <- conn
+	}()
+	select {
+	case <-dialer.started:
+	case <-ctx.Done():
+		t.Fatal("the client never dialed")
+	}
+	client.Reset()
+	close(dialer.release)
+	select {
+	case conn := <-dialed:
+		defer conn.Close()
+	case err := <-dialFailed:
+		t.Fatal("the dial was not retried: ", err)
+	case <-ctx.Done():
+		t.Fatal("the dial did not finish")
+	}
+	serverConn := handler.connection(t, ctx)
+	if serverConn.destination.String() != "example.com:80" {
+		t.Fatalf("the service was asked for %v", serverConn.destination)
+	}
 }
 
 func TestClientSessionsAreShared(t *testing.T) {
