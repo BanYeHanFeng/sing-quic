@@ -96,7 +96,7 @@ type bbrSender struct {
 
 	lastSampleIsAppLimited bool
 
-	lastEventHadLoss bool
+	lastSentTime time.Time
 
 	bytesInFlight ByteCount
 }
@@ -168,9 +168,12 @@ func (b *bbrSender) OnPacketSent(sentTime time.Time, bytesInFlight ByteCount, pa
 	b.lastSentPacket = packetNumber
 	b.bytesInFlight = bytesInFlight
 
-	if bytesInFlight == 0 && b.sampler.isAppLimited {
+	// 只有真正空闲超过一个最小 RTT 窗口后再发包才算离开静默，
+	// 低速率转发里每批数据之间都会排空队列，不能当成静默处理。
+	if bytesInFlight == 0 && !b.lastSentTime.IsZero() && sentTime.Sub(b.lastSentTime) > minRttExpiry {
 		b.exitingQuiescence = true
 	}
+	b.lastSentTime = sentTime
 
 	return b.sampler.OnPacketSent(sentTime, packetNumber, bytes, bytesInFlight)
 }
@@ -214,8 +217,6 @@ func (b *bbrSender) OnCongestionEvent(priorInFlight ByteCount, eventTime time.Ti
 	totalBytesAckedBefore := b.sampler.totalBytesAcked
 
 	var isRoundStart, minRttExpired bool
-
-	b.lastEventHadLoss = len(lostPackets) != 0
 
 	b.bytesInFlight = priorInFlight
 	for _, p := range ackedPackets {
@@ -311,6 +312,9 @@ func (b *bbrSender) probeRttCongestionWindow() ByteCount {
 
 func (b *bbrSender) maybeUpdateMinRtt(now time.Time, sampleMinRtt time.Duration) bool {
 	minRttExpired := b.minRtt != 0 && now.After(b.minRttTimestamp.Add(minRttExpiry))
+	if sampleMinRtt <= 0 {
+		return minRttExpired
+	}
 	if minRttExpired || sampleMinRtt < b.minRtt || b.minRtt == 0 {
 		b.minRtt = sampleMinRtt
 		b.minRttTimestamp = now
@@ -401,10 +405,6 @@ func (b *bbrSender) maybeExitStartupOrDrain(now time.Time) {
 }
 
 func (b *bbrSender) maybeEnterOrExitProbeRtt(now time.Time, isRoundStart, minRttExpired bool) {
-	if minRttExpired && b.lastEventHadLoss {
-		b.minRttTimestamp = now
-		minRttExpired = false
-	}
 	if minRttExpired && !b.exitingQuiescence && b.mode != bbrModeProbeRtt {
 		b.mode = bbrModeProbeRtt
 		b.pacingGain = 1.0
@@ -467,7 +467,8 @@ func (b *bbrSender) calculateCongestionWindow(bytesAcked ByteCount) {
 
 	targetWindow := b.getTargetCongestionWindow(b.congestionWindowGain)
 	if b.isAtFullBandwidth {
-		targetWindow += b.sampler.maxAckHeight()
+		// ACK 聚合的补偿最多一个 BDP：上行拥塞造成的确认堆积不是管道容量的证据。
+		targetWindow += min(b.sampler.maxAckHeight(), b.getTargetCongestionWindow(1))
 	}
 
 	if b.isAtFullBandwidth {

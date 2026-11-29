@@ -191,7 +191,7 @@ func (s *sender) handleAck(ack ack, now time.Time) {
 		if packet.packetNumber != ack.largest || !packet.ackEliciting {
 			continue
 		}
-		s.rtt.sample(now.Sub(packet.sentAt) - ack.delay)
+		s.rtt.sample(now.Sub(packet.sentAt), ack.delay)
 	}
 	s.probes = 0
 	s.probeSince = time.Time{}
@@ -226,6 +226,7 @@ func (s *sender) handleAck(ack ack, now time.Time) {
 			ackedInfo = append(ackedInfo, congestion.AckedPacketInfo{
 				SendState:    packet.sendState,
 				TimeSent:     packet.sentAt,
+				AckDelay:     min(ack.delay, maxAckDelay),
 				BytesAcked:   congestion.ByteCount(packet.size),
 				PacketNumber: congestion.PacketNumber(packet.packetNumber),
 			})

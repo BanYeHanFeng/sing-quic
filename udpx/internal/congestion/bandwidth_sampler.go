@@ -281,6 +281,9 @@ func (b *bandwidthSampler) onPacketAcknowledged(ackTime time.Time, packet AckedP
 
 	sample.bandwidth = min(packet.sendRate, ackRate)
 	sample.rtt = ackTime.Sub(packet.TimeSent)
+	if sample.rtt > packet.AckDelay {
+		sample.rtt -= packet.AckDelay
+	}
 
 	return *sample
 }

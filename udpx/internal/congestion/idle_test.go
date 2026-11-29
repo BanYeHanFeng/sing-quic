@@ -110,13 +110,14 @@ func TestBbrLeavesProbeRttWithoutAcknowledgements(t *testing.T) {
 		simulation.send(int(simulation.controller.GetCongestionWindow()/testDatagramSize), testDatagramSize)
 		simulation.acknowledge()
 	}
-	stableWindow := simulation.controller.congestionWindow
-	simulation.now = simulation.now.Add(minRttExpiry + time.Second)
-	simulation.send(8, testDatagramSize)
-	simulation.acknowledge()
+	for elapsed := time.Duration(0); simulation.controller.mode != bbrModeProbeRtt && elapsed <= minRttExpiry+2*testRoundTrip; elapsed += testRoundTrip {
+		simulation.send(1, testDatagramSize)
+		simulation.acknowledge()
+	}
 	if mode := simulation.controller.mode; mode != bbrModeProbeRtt {
 		t.Fatalf("mode %s after the minimum rtt expired", mode)
 	}
+	stableWindow := simulation.controller.congestionWindow
 	if window := simulation.controller.GetCongestionWindow(); window != simulation.controller.minCongestionWindow {
 		t.Fatalf("window of %d while probing the minimum rtt", window)
 	}
@@ -129,5 +130,26 @@ func TestBbrLeavesProbeRttWithoutAcknowledgements(t *testing.T) {
 	}
 	if window := simulation.controller.GetCongestionWindow(); window != stableWindow {
 		t.Fatalf("window of %d after leaving probe rtt, expected %d", window, stableWindow)
+	}
+}
+
+func TestBbrSkipsProbeRttOnResumingAfterIdle(t *testing.T) {
+	simulation := newIdleSimulation()
+	for round := 0; round < 40; round++ {
+		simulation.send(int(simulation.controller.GetCongestionWindow()/testDatagramSize), testDatagramSize)
+		simulation.acknowledge()
+	}
+	simulation.now = simulation.now.Add(minRttExpiry + time.Second)
+	simulation.send(8, testDatagramSize)
+	simulation.acknowledge()
+	if mode := simulation.controller.mode; mode == bbrModeProbeRtt {
+		t.Fatal("probe_rtt entered on the first round after an idle period")
+	}
+	for round := 0; round < 240 && simulation.controller.mode != bbrModeProbeRtt; round++ {
+		simulation.send(8, testDatagramSize)
+		simulation.acknowledge()
+	}
+	if mode := simulation.controller.mode; mode != bbrModeProbeRtt {
+		t.Fatalf("mode %s once traffic resumed", mode)
 	}
 }
