@@ -52,7 +52,7 @@ func (c *Conn) sendLoop() {
 		outcome := c.step(time.Now())
 		// 路径变了就丢掉按旧路径打好的批：这些帧已经由 resetPath 放回队列。
 		if len(outcome.packets) > 0 && outcome.generation == c.pathGen.Load() {
-			if err := c.write(outcome.packets); err != nil {
+			if err := c.write(outcome.packets); err != nil && !c.recoverPath(err) {
 				c.fail(err, false)
 			}
 		}
@@ -70,6 +70,17 @@ func (c *Conn) sendLoop() {
 			return
 		}
 	}
+}
+
+// recoverPath 路径失效时请上层拨一条新路径：换好之后在途的这批包已经重新排队，
+// 继续用同一条连接发送，流与通道都不用断。
+func (c *Conn) recoverPath(cause error) bool {
+	if c.options.Migrate == nil || !isPathFailure(cause) {
+		return false
+	}
+	c.logDebug("path failed: ", cause)
+	c.tracer.record("udpx:path_failed", tracePathFailed{Reason: cause.Error()})
+	return c.options.Migrate(c) == nil
 }
 
 // write 发出本批包。EMSGSIZE 说明路径装不下：丢弃探测候选或下调 MTU，帧放回队列重发。

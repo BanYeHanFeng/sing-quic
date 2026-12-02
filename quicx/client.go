@@ -132,6 +132,10 @@ func (c *Client) dialSession(generation uint64) (*session, error) {
 		current = newSession(c.ctx, conn, c.logger, "to "+c.serverAddr.String(), c.forgetSession, nil)
 		return current
 	}
+	options.Migrate = func(conn *udpx.Conn) error {
+		c.logger.Debug("QUICX path failed: server=", c.serverAddr)
+		return c.migrateConn(conn)
+	}
 	_, err = udpx.Dial(c.ctx, bindPacketConn(udpConn), remote, c.credential, options)
 	if err != nil {
 		_ = udpConn.Close()
@@ -218,8 +222,6 @@ func (c *Client) Reset() {
 }
 
 func (c *Client) migrate(current *session) {
-	c.migrateAccess.Lock()
-	defer c.migrateAccess.Unlock()
 	c.access.Lock()
 	active := c.session == current && !c.closed
 	c.access.Unlock()
@@ -227,20 +229,32 @@ func (c *Client) migrate(current *session) {
 		return
 	}
 	dialStart := time.Now()
-	udpConn, err := c.dialer.DialContext(c.ctx, "udp", c.serverAddr)
+	err := c.migrateConn(current.conn)
 	if err != nil {
-		c.logger.Error("QUICX migration failed: stage=dial server=", c.serverAddr, " elapsed=", dialElapsed(dialStart), " error=", err)
-		current.closeWithError(net.ErrClosed)
-		return
-	}
-	err = current.conn.Migrate(bindPacketConn(udpConn), udpConn.RemoteAddr())
-	if err != nil {
-		_ = udpConn.Close()
-		c.logger.Error("QUICX migration failed: stage=migrate server=", c.serverAddr, " elapsed=", dialElapsed(dialStart), " error=", err)
+		c.logger.Error("QUICX migration failed: server=", c.serverAddr, " elapsed=", dialElapsed(dialStart), " error=", err)
 		current.closeWithError(net.ErrClosed)
 		return
 	}
 	c.logger.Debug("QUICX migrated: server=", c.serverAddr, " elapsed=", dialElapsed(dialStart))
+}
+
+// migrateConn 拨一条新 UDP socket 并把连接换上去；返回错误表示这条路径换不过去。
+func (c *Client) migrateConn(conn *udpx.Conn) error {
+	c.migrateAccess.Lock()
+	defer c.migrateAccess.Unlock()
+	if conn.Context().Err() != nil {
+		return net.ErrClosed
+	}
+	udpConn, err := c.dialer.DialContext(c.ctx, "udp", c.serverAddr)
+	if err != nil {
+		return E.Cause(err, "dial transport")
+	}
+	err = conn.Migrate(bindPacketConn(udpConn), udpConn.RemoteAddr())
+	if err != nil {
+		_ = udpConn.Close()
+		return E.Cause(err, "migrate")
+	}
+	return nil
 }
 
 func (c *Client) CloseWithError(err error) error {
