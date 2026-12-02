@@ -12,10 +12,11 @@ import (
 )
 
 type stepOutcome struct {
-	packets []udpio.Packet
-	wait    time.Duration
-	cause   error
-	done    bool
+	packets    []udpio.Packet
+	generation uint64
+	wait       time.Duration
+	cause      error
+	done       bool
 }
 
 // step 一次加锁内完成：定时器、探测规划、打包、算下一次唤醒。
@@ -24,6 +25,7 @@ func (c *Conn) step(now time.Time) stepOutcome {
 	defer c.sendMu.Unlock()
 	s := &c.send
 	var outcome stepOutcome
+	outcome.generation = c.pathGen.Load()
 	outcome.cause = s.runTimers(now)
 	if outcome.cause == nil {
 		s.batch.reset()
@@ -48,7 +50,8 @@ func (c *Conn) sendLoop() {
 	defer timer.Stop()
 	for {
 		outcome := c.step(time.Now())
-		if len(outcome.packets) > 0 {
+		// 路径变了就丢掉按旧路径打好的批：这些帧已经由 resetPath 放回队列。
+		if len(outcome.packets) > 0 && outcome.generation == c.pathGen.Load() {
 			if err := c.write(outcome.packets); err != nil {
 				c.fail(err, false)
 			}
@@ -75,7 +78,9 @@ func (c *Conn) sendLoop() {
 // trace 在这里按 socket 的反馈记账：写出去的才算 packet_sent，其余记丢弃，
 // 否则 qlog 里会出现从未离开本机的包，事后排查会被带偏。
 func (c *Conn) write(packets []udpio.Packet) error {
-	written, err := c.io.WritePackets(packets)
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	written, err := c.currentIO().WritePackets(packets)
 	c.traceBatch(written, err)
 	if err == nil {
 		return nil
@@ -159,7 +164,10 @@ func isMessageTooLong(err error) bool {
 func (s *sender) releaseFailed(failed []*sentPacket) {
 	var retransmit []outFrame
 	for _, sent := range failed {
-		s.inFlight.remove(sent)
+		if !s.inFlight.remove(sent) {
+			// 已经由 resetPath 放回队列，再回队一次会让同一帧被两次确认回收。
+			continue
+		}
 		for index := range sent.frames {
 			frame := sent.frames[index]
 			if frame.kind == frameMTU {

@@ -86,15 +86,20 @@ type Handler interface {
 }
 
 type Conn struct {
-	socket     net.PacketConn
-	io         udpio.Conn
 	ownsSocket bool
-	options    Options
-	logger     logger.Logger
-	logTag     string
-	tracer     *tracer
-	handler    Handler
-	initiator  bool
+
+	socketAccess sync.Mutex // 串行化换 socket 与取用
+	socket       net.PacketConn
+	io           udpio.Conn
+	writeMu      sync.Mutex // 一次写批次与换 socket 互斥
+	socketGen    atomic.Uint64
+	pathGen      atomic.Uint64
+	options      Options
+	logger       logger.Logger
+	logTag       string
+	tracer       *tracer
+	handler      Handler
+	initiator    bool
 
 	localID    connectionID
 	peerID     connectionID
@@ -201,7 +206,20 @@ func (c *Conn) logDebug(args ...any) {
 }
 
 func (c *Conn) LocalAddr() net.Addr {
-	return c.socket.LocalAddr()
+	socket, _ := c.currentSocket()
+	return socket.LocalAddr()
+}
+
+// currentSocket 取当前 socket 与它的批量收发封装；换 socket 由 socketAccess 串起来。
+func (c *Conn) currentSocket() (net.PacketConn, udpio.Conn) {
+	c.socketAccess.Lock()
+	defer c.socketAccess.Unlock()
+	return c.socket, c.io
+}
+
+func (c *Conn) currentIO() udpio.Conn {
+	_, io := c.currentSocket()
+	return io
 }
 
 func (c *Conn) RemoteAddr() net.Addr {
@@ -272,7 +290,8 @@ func (c *Conn) finish(cause error) {
 	c.cancel(cause)
 	c.closeStreams(cause)
 	if c.ownsSocket {
-		_ = c.socket.Close()
+		socket, _ := c.currentSocket()
+		_ = socket.Close()
 	}
 	if c.onClose != nil {
 		c.onClose()
@@ -353,8 +372,63 @@ func Dial(ctx context.Context, socket net.PacketConn, remote net.Addr, credentia
 		return nil, rejected
 	}
 	go c.sendLoop()
-	go c.recvLoop()
+	go c.recvLoop(c.currentIO(), 0)
 	return c, nil
+}
+
+// Migrate 接口变化后把连接换到新 socket 上：流与通道都保留，在途包重新排队，
+// MTU、拥塞窗口与 RTT 按新路径重来。新 socket 的所有权转移给连接，旧 socket 由连接关闭。
+func (c *Conn) Migrate(socket net.PacketConn, remote net.Addr) error {
+	if !c.ownsSocket {
+		return E.New("only the side that owns its socket can migrate")
+	}
+	if socket == nil || remote == nil {
+		return E.New("missing migration target")
+	}
+	c.peerAddr.Store(&remote)
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	c.sendMu.Lock()
+	if c.send.closing || c.ctx.Err() != nil {
+		c.sendMu.Unlock()
+		return net.ErrClosed
+	}
+	c.send.resetPath()
+	c.pathGen.Add(1)
+	c.sendMu.Unlock()
+	io := udpio.New(socket)
+	c.socketAccess.Lock()
+	previous := c.socket
+	c.socket = socket
+	c.io = io
+	generation := c.socketGen.Add(1)
+	c.socketAccess.Unlock()
+	if c.ctx.Err() != nil {
+		// 收尾已经把旧 socket 关掉了，别把新 socket 留成没人管的描述符。
+		_ = socket.Close()
+		return net.ErrClosed
+	}
+	c.logDebug("migrated to ", remote)
+	c.tracer.record("recovery:path_changed", tracePathChanged{Remote: remote.String(), Reason: "migration"})
+	go c.recvLoop(io, generation)
+	_ = previous.Close()
+	c.wake()
+	return nil
+}
+
+// rebound 对端换了网络：路径状态按新路径重来，流与通道保留。
+func (c *Conn) rebound() {
+	c.sendMu.Lock()
+	if c.send.closing {
+		c.sendMu.Unlock()
+		return
+	}
+	c.send.resetPath()
+	c.pathGen.Add(1)
+	c.sendMu.Unlock()
+	c.logDebug("peer moved to ", c.RemoteAddr())
+	c.tracer.record("recovery:path_changed", tracePathChanged{Remote: c.RemoteAddr().String(), Reason: "peer_moved"})
+	c.wake()
 }
 
 func exchangeHello(ctx context.Context, socket net.PacketConn, remote net.Addr, handshake *clientHandshake, trace *tracer) (handshakeResult, error) {
@@ -411,19 +485,26 @@ func exchangeHello(ctx context.Context, socket net.PacketConn, remote net.Addr, 
 	}
 }
 
-func (c *Conn) recvLoop() {
+// recvLoop 只吃自己那一代 socket：迁移换下来的循环看到新代号就安静退出。
+func (c *Conn) recvLoop(io udpio.Conn, generation uint64) {
 	buffer := make([]byte, maxReceiveSize)
 	for {
-		packet, err := c.io.ReadPacket(buffer)
+		packet, err := io.ReadPacket(buffer)
 		if err != nil {
 			if c.ctx.Err() != nil {
 				return
 			}
 			if isClosed(err) {
+				if c.socketGen.Load() != generation {
+					return
+				}
 				c.shutdown(net.ErrClosed, false)
 				return
 			}
 			continue
+		}
+		if c.socketGen.Load() != generation {
+			return
 		}
 		packet.ForEach(func(datagram []byte) {
 			_ = c.handlePacket(datagram, packet.Addr)

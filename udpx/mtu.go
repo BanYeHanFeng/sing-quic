@@ -39,8 +39,8 @@ func NewMTUCache() *MTUCache {
 	return &MTUCache{values: make(map[string]int)}
 }
 
-// mtuCacheKey 只按 IP 记：MTU 是路径属性，和端口、连接都没有关系。
-func mtuCacheKey(remote net.Addr) string {
+// remoteHost 只保留地址里的 IP：MTU 与路径状态都是路径属性，和端口、连接无关。
+func remoteHost(remote net.Addr) string {
 	udpAddr, isUDPAddr := remote.(*net.UDPAddr)
 	if isUDPAddr && udpAddr.IP != nil {
 		return udpAddr.IP.String()
@@ -48,17 +48,27 @@ func mtuCacheKey(remote net.Addr) string {
 	return remote.String()
 }
 
+// sameHost 判断两个对端是否在同一条路径上：端口变化（NAT 重绑）不换路径。
+func sameHost(a, b net.Addr) bool {
+	addrA, isUDPA := a.(*net.UDPAddr)
+	addrB, isUDPB := b.(*net.UDPAddr)
+	if isUDPA && isUDPB {
+		return addrA.IP.Equal(addrB.IP)
+	}
+	return a.String() == b.String()
+}
+
 func (c *MTUCache) load(remote net.Addr) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.values[mtuCacheKey(remote)]
+	return c.values[remoteHost(remote)]
 }
 
 func (c *MTUCache) store(remote net.Addr, mtu int) {
 	if mtu <= mtuMin {
 		return
 	}
-	key := mtuCacheKey(remote)
+	key := remoteHost(remote)
 	c.mu.Lock()
 	c.values[key] = mtu
 	c.mu.Unlock()
