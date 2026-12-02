@@ -256,6 +256,51 @@ func TestTraceCapacityLimit(t *testing.T) {
 	}
 }
 
+// 配额是整个目录共享的：会话写满后，下一个会话靠淘汰最旧的文件继续记录，
+// 目录里上一个进程留下的文件同样计入占用。
+func TestTraceQuotaSharedAcrossFiles(t *testing.T) {
+	dir := t.TempDir()
+	stale := filepath.Join(dir, "client-0000000000000000-20260101T000000.000000"+traceFileExt)
+	err := os.WriteFile(stale, make([]byte, 400<<10), 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Hour)
+	err = os.Chtimes(stale, old, old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	padding := strings.Repeat("x", 64<<10)
+	record := func(current *tracer, count int) {
+		for range count {
+			current.record("udpx:test", struct {
+				Padding string `json:"padding"`
+			}{Padding: padding})
+		}
+	}
+	first := newTracer(dir, "client", connectionID{1}, 1, logger.NOP())
+	record(first, 10)
+	first.close()
+	_, err = os.Stat(stale)
+	if !os.IsNotExist(err) {
+		t.Fatalf("the stale trace file survived the quota: %v", err)
+	}
+	second := newTracer(dir, "client", connectionID{2}, 1, logger.NOP())
+	record(second, 10)
+	second.close()
+	matches, err := filepath.Glob(filepath.Join(dir, "*"+traceFileExt))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(matches) != 1 || matches[0] != second.path {
+		t.Fatalf("the trace directory holds %v, only %s should survive", matches, second.path)
+	}
+	_, records := readTrace(t, dir, "client")
+	if len(records) != 10 {
+		t.Fatalf("the surviving trace holds %d records", len(records))
+	}
+}
+
 // 拥塞状态只在真正变化时记录，否则每个发送步都会写一条 old == new 的噪音。
 func TestTraceCongestionStateOnlyOnChange(t *testing.T) {
 	dir := t.TempDir()
