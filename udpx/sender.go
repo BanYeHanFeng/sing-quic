@@ -8,11 +8,7 @@ import (
 	"github.com/sagernet/sing-quic/udpx/internal/congestion"
 )
 
-const (
-	maxProbeBackoff = 5
-
-	maxProbeSilence = 20 * time.Second
-)
+const maxProbeBackoff = 5
 
 const frameBufferSize = maxPacketSize
 
@@ -266,8 +262,8 @@ func (s *sender) probeLocked(now time.Time) error {
 	if s.probes == 1 {
 		s.probeSince = now
 	}
-	if now.Sub(s.probeSince) >= maxProbeSilence {
-		s.conn.logDebug("probe ", oldest.packetNumber, " unanswered for ", maxProbeSilence, ", closing")
+	if silence := s.probeSilence(); now.Sub(s.probeSince) >= silence {
+		s.conn.logDebug("probe ", oldest.packetNumber, " unanswered for ", silence, ", closing")
 		return ErrProbeTimeout
 	}
 	s.conn.tracer.record("recovery:packet_lost", tracePacketLost{
@@ -292,6 +288,12 @@ func (s *sender) probeLocked(now time.Time) error {
 	return nil
 }
 
+// probeSilence 用空闲超时决定多长的静默算对端消失。
+// 两个定时器描述的是同一件事，分开取值只会让配置的 idle_timeout 看起来没生效。
+func (s *sender) probeSilence() time.Duration {
+	return s.conn.options.IdleTimeout
+}
+
 func (s *sender) ptoDeadline() time.Time {
 	if s.inFlight.len() == 0 {
 		return time.Time{}
@@ -303,7 +305,7 @@ func (s *sender) ptoDeadline() time.Time {
 	deadline := base.Add(s.rtt.pto() << min(s.probes, maxProbeBackoff))
 	if s.probes > 0 {
 		// 探测重发会刷新 lastSentAt，退避只能拉长重发间隔，静默上限必须准时到期。
-		limit := s.probeSince.Add(maxProbeSilence)
+		limit := s.probeSince.Add(s.probeSilence())
 		if limit.Before(deadline) {
 			deadline = limit
 		}
