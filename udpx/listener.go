@@ -95,7 +95,7 @@ func (l *Listener) readLoop() {
 				return
 			}
 			if isClosed(err) {
-				l.shutdown(err)
+				l.shutdown(net.ErrClosed)
 				return
 			}
 			continue
