@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"time"
 
@@ -19,14 +20,20 @@ const (
 
 	traceRecordSeparator = 0x1e
 
+	traceFileExt = ".sqlog"
+
 	defaultTraceCapacity = 384
+
+	// traceFlushInterval 决定缓冲区多久落盘一次，进程被杀时最多丢这么多事件。
+	traceFlushInterval = time.Second
 )
 
 // TraceOptions 控制 qlog 输出。
 type TraceOptions struct {
 	// Dir 非空时每条连接在里面写一个 qlog JSON-SEQ 文件。
 	Dir string
-	// Capacity 是单个文件的上限，单位 MB，零值使用默认值 384。
+	// Capacity 是这个目录里全部 qlog 的合计上限，单位 MB，零值使用默认值 384。
+	// 目录里已有的文件同样计入占用，写满后按最旧优先淘汰，始终留下最近的数据。
 	Capacity int
 }
 
@@ -42,7 +49,7 @@ type traceEvent struct {
 type tracer struct {
 	start time.Time
 	path  string
-	limit int
+	quota *traceQuota
 
 	mu      sync.Mutex
 	events  chan traceEvent
@@ -55,16 +62,14 @@ func newTracer(dir string, vantage string, groupID connectionID, capacity int, l
 	if dir == "" {
 		return nil
 	}
-	if capacity <= 0 {
-		capacity = defaultTraceCapacity
-	}
 	err := os.MkdirAll(dir, 0o755)
 	if err != nil {
 		log.Debug("udpx: create trace directory: ", err)
 		return nil
 	}
+	quota := traceQuotaFor(dir, capacity)
 	now := time.Now()
-	path := filepath.Join(dir, vantage+"-"+groupID.String()+"-"+now.Format("20060102T150405.000000")+".sqlog")
+	path := filepath.Join(quota.dir, vantage+"-"+groupID.String()+"-"+now.Format("20060102T150405.000000")+traceFileExt)
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		log.Debug("udpx: create trace file: ", err)
@@ -73,7 +78,7 @@ func newTracer(dir string, vantage string, groupID connectionID, capacity int, l
 	t := &tracer{
 		start:  now,
 		path:   path,
-		limit:  capacity << 20,
+		quota:  quota,
 		events: make(chan traceEvent, traceQueueSize),
 		done:   make(chan struct{}),
 	}
@@ -113,63 +118,81 @@ func (t *tracer) close() {
 }
 
 func (t *tracer) run(file *os.File, vantage string, groupID connectionID) {
-	defer close(t.done)
-	defer file.Close()
 	writer := bufio.NewWriterSize(file, 64<<10)
-	defer writer.Flush()
-	written := t.writeHeader(writer, vantage, groupID)
+	written, ok := t.writeHeader(writer, vantage, groupID)
+	if ok {
+		written += t.writeEvents(writer)
+	}
+	_ = writer.Flush()
+	_ = file.Close()
+	if ok {
+		t.quota.release(t.path, int64(written))
+	} else {
+		_ = os.Remove(t.path)
+	}
+	close(t.done)
+}
+
+// writeEvents 消费队列并返回写下的字节数，配额不够的事件只计数不落盘。
+func (t *tracer) writeEvents(writer *bufio.Writer) int {
+	written := 0
 	writtenEvents := 0
 	dropped := 0
-	full := false
+	truncated := false
+	flushed := time.Now()
 	for event := range t.events {
-		if full {
-			dropped++
-			continue
-		}
-		record := traceRecord{
+		line, err := json.Marshal(traceRecord{
 			Time: traceMillis(event.at),
 			Name: event.name,
 			Data: event.data,
-		}
-		line, err := json.Marshal(record)
+		})
 		if err != nil {
 			dropped++
 			continue
 		}
-		if written+len(line)+2 > t.limit {
-			full = true
+		if !t.quota.reserve(int64(len(line)) + 2) {
+			truncated = true
 			dropped++
 			continue
 		}
-		_, _ = writer.Write([]byte{traceRecordSeparator})
-		_, _ = writer.Write(line)
-		_, _ = writer.Write([]byte{'\n'})
-		written += len(line) + 2
+		written += t.writeLine(writer, line)
 		writtenEvents++
+		if time.Since(flushed) >= traceFlushInterval {
+			_ = writer.Flush()
+			flushed = time.Now()
+		}
 	}
 	t.mu.Lock()
 	dropped += t.dropped
 	t.mu.Unlock()
-	if dropped > 0 || full {
-		record := traceRecord{
-			Time: traceMillis(time.Since(t.start)),
-			Name: "udpx:trace_closed",
-			Data: traceClosed{
-				Events:  writtenEvents,
-				Dropped: dropped,
-				Bytes:   written,
-			},
-		}
-		line, err := json.Marshal(record)
-		if err == nil {
-			_, _ = writer.Write([]byte{traceRecordSeparator})
-			_, _ = writer.Write(line)
-			_, _ = writer.Write([]byte{'\n'})
-		}
+	if dropped == 0 && !truncated {
+		return written
 	}
+	line, err := json.Marshal(traceRecord{
+		Time: traceMillis(time.Since(t.start)),
+		Name: "udpx:trace_closed",
+		Data: traceClosed{
+			Events:  writtenEvents,
+			Dropped: dropped,
+			Bytes:   written,
+		},
+	})
+	if err != nil {
+		return written
+	}
+	// 收尾记录很小，允许它超额写出，否则文件被截断时看不出原因。
+	t.quota.reserve(int64(len(line)) + 2)
+	return written + t.writeLine(writer, line)
 }
 
-func (t *tracer) writeHeader(writer *bufio.Writer, vantage string, groupID connectionID) int {
+func (t *tracer) writeLine(writer *bufio.Writer, line []byte) int {
+	_, _ = writer.Write([]byte{traceRecordSeparator})
+	_, _ = writer.Write(line)
+	_, _ = writer.Write([]byte{'\n'})
+	return len(line) + 2
+}
+
+func (t *tracer) writeHeader(writer *bufio.Writer, vantage string, groupID connectionID) (int, bool) {
 	header := traceFileHeader{
 		FileSchema:          "urn:ietf:params:qlog:file:sequential",
 		SerializationFormat: "application/qlog+json-seq",
@@ -190,12 +213,112 @@ func (t *tracer) writeHeader(writer *bufio.Writer, vantage string, groupID conne
 	}
 	line, err := json.Marshal(header)
 	if err != nil {
-		return t.limit
+		return 0, false
 	}
-	_, _ = writer.Write([]byte{traceRecordSeparator})
-	_, _ = writer.Write(line)
-	_, _ = writer.Write([]byte{'\n'})
-	return len(line) + 2
+	if !t.quota.reserve(int64(len(line)) + 2) {
+		return 0, false
+	}
+	return t.writeLine(writer, line), true
+}
+
+// traceQuota 是目录级的 qlog 配额：同一目录里所有文件合计不超过 limit 字节。
+// 目录里已有的文件也计入占用，写完的文件排进淘汰队列，配额不够时按最旧优先删除。
+type traceQuota struct {
+	dir   string
+	limit int64
+
+	mu        sync.Mutex
+	used      int64
+	evictable []traceCandidate
+}
+
+type traceCandidate struct {
+	path string
+	size int64
+	at   time.Time
+}
+
+var traceQuotas struct {
+	sync.Mutex
+	dirs map[string]*traceQuota
+}
+
+// traceQuotaFor 取目录共享的配额。capacity 是该目录合计上限（MB），
+// 同一目录被配置成不同上限时以最小值生效。
+func traceQuotaFor(dir string, capacity int) *traceQuota {
+	if capacity <= 0 {
+		capacity = defaultTraceCapacity
+	}
+	limit := int64(capacity) << 20
+	key, err := filepath.Abs(dir)
+	if err != nil {
+		key = dir
+	}
+	traceQuotas.Lock()
+	defer traceQuotas.Unlock()
+	if traceQuotas.dirs == nil {
+		traceQuotas.dirs = make(map[string]*traceQuota)
+	}
+	quota, loaded := traceQuotas.dirs[key]
+	if !loaded {
+		quota = newTraceQuota(key, limit)
+		traceQuotas.dirs[key] = quota
+		return quota
+	}
+	quota.mu.Lock()
+	if limit < quota.limit {
+		quota.limit = limit
+	}
+	quota.mu.Unlock()
+	return quota
+}
+
+// newTraceQuota 统计目录里已有的 qlog，让配额跨进程重启依然有效。
+func newTraceQuota(dir string, limit int64) *traceQuota {
+	quota := &traceQuota{dir: dir, limit: limit}
+	matches, err := filepath.Glob(filepath.Join(dir, "*"+traceFileExt))
+	if err != nil {
+		return quota
+	}
+	for _, path := range matches {
+		info, err := os.Stat(path)
+		if err != nil {
+			continue
+		}
+		quota.used += info.Size()
+		quota.evictable = append(quota.evictable, traceCandidate{path: path, size: info.Size(), at: info.ModTime()})
+	}
+	sort.Slice(quota.evictable, func(i, j int) bool {
+		return quota.evictable[i].at.Before(quota.evictable[j].at)
+	})
+	return quota
+}
+
+// release 把写完的文件交给淘汰队列，它的字节继续占用配额。
+func (q *traceQuota) release(path string, size int64) {
+	q.mu.Lock()
+	q.evictable = append(q.evictable, traceCandidate{path: path, size: size, at: time.Now()})
+	q.mu.Unlock()
+}
+
+// reserve 申请 n 字节配额，空间不够时淘汰最旧的已写完文件。
+func (q *traceQuota) reserve(n int64) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for q.used+n > q.limit && len(q.evictable) > 0 {
+		candidate := q.evictable[0]
+		q.evictable = q.evictable[1:]
+		err := os.Remove(candidate.path)
+		if err != nil {
+			continue
+		}
+		q.used -= candidate.size
+	}
+	if q.used+n > q.limit {
+		return false
+	}
+	q.used += n
+	return true
 }
 
 func (id connectionID) String() string {
