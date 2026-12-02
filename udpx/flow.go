@@ -24,15 +24,16 @@ type receiveWindow struct {
 	read     uint64 // 上层已取走的字节
 	received uint64 // 已收到的字节
 	limit    uint64 // 已通告的上限
-	window   uint64 // 每次推进的窗口大小
+	window   uint64 // 窗口上限
+	size     uint64 // 当前窗口大小，从初值翻倍到这个上限
 }
 
 func newStreamReceiveWindow() receiveWindow {
-	return receiveWindow{limit: initialStreamWindow, window: streamWindow}
+	return receiveWindow{limit: initialStreamWindow, window: streamWindow, size: initialStreamWindow}
 }
 
 func newConnectionReceiveWindow() receiveWindow {
-	return receiveWindow{limit: initialConnectionWindow, window: connectionWindow}
+	return receiveWindow{limit: initialConnectionWindow, window: connectionWindow, size: initialConnectionWindow}
 }
 
 // add 记入 n 个已收字节；超出已通告的窗口说明对端犯规。
@@ -56,12 +57,16 @@ func (w *receiveWindow) onRead(n int) {
 	w.read += uint64(n)
 }
 
-// next 在窗口被用掉一半以上时推进，返回新上限。
+// next 在读侧取走当前窗口一半以上时推进，返回新上限。
+// 推进时窗口翻倍，直到 window 上限；没人读时窗口不动，初值于是真的生效。
 func (w *receiveWindow) next() (uint64, bool) {
-	if w.received < w.limit && w.limit-w.received > w.window/2 {
+	if w.read < w.limit-w.size+w.size/2 {
 		return 0, false
 	}
-	limit := min(w.received+w.window, w.read+2*w.window)
+	if w.size < w.window {
+		w.size = min(w.size*2, w.window)
+	}
+	limit := w.read + w.size
 	if limit <= w.limit {
 		return 0, false
 	}
