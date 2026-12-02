@@ -10,6 +10,7 @@ import (
 	"os"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -206,12 +207,13 @@ func (c *batchedConn) send(data []byte, addr net.Addr, segmentSize int) error {
 	c.sendOOB = oob
 	c.sendAddr = sockaddr
 	c.sendN, c.sendErr = 0, nil
+	_ = c.SetWriteDeadline(time.Now().Add(writeStallTimeout))
 	waitErr := c.raw.Write(c.writeFn)
 	written, sendErr := c.sendN, c.sendErr
 	c.sendBuf, c.sendOOB, c.sendAddr = nil, nil, nil
 	c.sendN, c.sendErr = 0, nil
 	if waitErr != nil {
-		return waitErr
+		return wrapStall(waitErr)
 	}
 	if sendErr != nil {
 		return os.NewSyscallError("sendmsg", sendErr)
