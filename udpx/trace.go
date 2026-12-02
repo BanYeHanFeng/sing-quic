@@ -486,6 +486,11 @@ type traceDatagramDrop struct {
 	Reason  string `json:"reason"`
 }
 
+type tracePathChanged struct {
+	Remote string `json:"remote"`
+	Reason string `json:"reason"`
+}
+
 type traceHello struct {
 	Attempt int     `json:"attempt"`
 	Length  int     `json:"length,omitempty"`

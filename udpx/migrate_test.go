@@ -1,0 +1,123 @@
+package udpx
+
+import (
+	"bytes"
+	"net"
+	"testing"
+	"time"
+)
+
+// 接口变化后把连接换到新 socket：流不动，服务端跟到新的源地址。
+func TestMigrateKeepsStreams(t *testing.T) {
+	credential := NewCredential("password")
+	listenerConn := udpConn(t)
+	listener, peers := testListen(t, listenerConn, credential, Options{MTU: mtuIPv4})
+	defer listener.Close()
+	ctx := testContext(t, 20*time.Second)
+	client := testDial(t, ctx, udpConn(t), listenerConn.LocalAddr(), credential, Options{MTU: mtuIPv4})
+	server := testAccept(t, ctx, peers)
+	stream, err := client.OpenStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted, err := server.AcceptStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := testPayload(4096)
+	_, err = stream.Write(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readAll(t, accepted, len(payload))
+
+	migrated := udpConn(t)
+	err = client.Migrate(migrated, listenerConn.LocalAddr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if client.LocalAddr().String() != migrated.LocalAddr().String() {
+		t.Fatalf("the connection still sends from %v", client.LocalAddr())
+	}
+
+	afterMigration := testPayload(8192)
+	_, err = stream.Write(afterMigration)
+	if err != nil {
+		t.Fatalf("write after migration: %v", err)
+	}
+	readAll(t, accepted, len(afterMigration))
+	_, err = accepted.Write(payload)
+	if err != nil {
+		t.Fatalf("the server could not write after migration: %v", err)
+	}
+	readAll(t, stream, len(payload))
+	if server.RemoteAddr().String() != migrated.LocalAddr().String() {
+		t.Fatalf("the server still sends to %v", server.RemoteAddr())
+	}
+}
+
+// 迁移时在途的数据不会丢：resetPath 把它们重新排队，换到新路径后照旧送达。
+func TestMigrateRequeuesFlightData(t *testing.T) {
+	client, server, listener := testSetup(t, Options{}, Options{})
+	defer listener.Close()
+	defer server.CloseWithError(nil)
+	ctx := testContext(t, 20*time.Second)
+	stream, err := client.OpenStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted, err := server.AcceptStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := testPayload(256 * 1024)
+	_, err = stream.Write(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = client.Migrate(udpConn(t), client.RemoteAddr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if read := readAll(t, accepted, len(payload)); !bytes.Equal(read, payload) {
+		t.Fatal("the payload arrived corrupted across the migration")
+	}
+}
+
+func TestMigrateRefusedWithoutOwnSocket(t *testing.T) {
+	client, server, listener := testSetup(t, Options{}, Options{})
+	defer listener.Close()
+	defer server.CloseWithError(nil)
+	err := server.Migrate(udpConn(t), client.LocalAddr())
+	if err == nil {
+		t.Fatal("a connection that shares its socket migrated")
+	}
+	err = client.Migrate(nil, client.RemoteAddr())
+	if err == nil {
+		t.Fatal("a connection migrated without a target")
+	}
+}
+
+func TestMigrateRefusedAfterClose(t *testing.T) {
+	client, server, listener := testSetup(t, Options{}, Options{})
+	defer listener.Close()
+	_ = server.CloseWithError(nil)
+	_ = client.CloseWithError(nil)
+	err := client.Migrate(udpConn(t), client.RemoteAddr())
+	if err == nil {
+		t.Fatal("a closed connection migrated")
+	}
+	if !IsNormalClose(err) {
+		t.Fatalf("the migration failed with %v", err)
+	}
+}
+
+func TestSameHost(t *testing.T) {
+	binding := &net.UDPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 1000}
+	if !sameHost(binding, &net.UDPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 2000}) {
+		t.Fatal("the same address on another port was taken as a new path")
+	}
+	if sameHost(binding, &net.UDPAddr{IP: net.IPv4(10, 0, 0, 2), Port: 1000}) {
+		t.Fatal("another address was taken as the same path")
+	}
+}

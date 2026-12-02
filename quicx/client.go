@@ -48,6 +48,8 @@ type Client struct {
 	generation uint64
 	closed     bool
 	dialGroup  singleflight.Group
+
+	migrateAccess sync.Mutex
 }
 
 func NewClient(options ClientOptions) (*Client, error) {
@@ -202,16 +204,43 @@ func (c *Client) ListenPacket(ctx context.Context) (net.PacketConn, error) {
 	return current.openChannel(c.ctx)
 }
 
+// Reset 网络变化后把现有会话换到新接口上，流与通道都保留；迁移失败才丢掉会话重连。
 func (c *Client) Reset() {
 	c.access.Lock()
 	c.generation++
 	current := c.session
-	c.session = nil
 	c.access.Unlock()
-	if current != nil {
-		c.logger.Debug("QUICX network changed: server=", c.serverAddr)
-		current.closeWithError(net.ErrClosed)
+	if current == nil {
+		return
 	}
+	c.logger.Debug("QUICX network changed: server=", c.serverAddr)
+	go c.migrate(current)
+}
+
+func (c *Client) migrate(current *session) {
+	c.migrateAccess.Lock()
+	defer c.migrateAccess.Unlock()
+	c.access.Lock()
+	active := c.session == current && !c.closed
+	c.access.Unlock()
+	if !active || current.conn.Context().Err() != nil {
+		return
+	}
+	dialStart := time.Now()
+	udpConn, err := c.dialer.DialContext(c.ctx, "udp", c.serverAddr)
+	if err != nil {
+		c.logger.Error("QUICX migration failed: stage=dial server=", c.serverAddr, " elapsed=", dialElapsed(dialStart), " error=", err)
+		current.closeWithError(net.ErrClosed)
+		return
+	}
+	err = current.conn.Migrate(bindPacketConn(udpConn), udpConn.RemoteAddr())
+	if err != nil {
+		_ = udpConn.Close()
+		c.logger.Error("QUICX migration failed: stage=migrate server=", c.serverAddr, " elapsed=", dialElapsed(dialStart), " error=", err)
+		current.closeWithError(net.ErrClosed)
+		return
+	}
+	c.logger.Debug("QUICX migrated: server=", c.serverAddr, " elapsed=", dialElapsed(dialStart))
 }
 
 func (c *Client) CloseWithError(err error) error {

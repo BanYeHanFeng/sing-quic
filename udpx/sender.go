@@ -123,6 +123,38 @@ func (s *sender) init(conn *Conn, mtu int) {
 	s.idleAt = time.Now().Add(conn.options.IdleTimeout)
 }
 
+// resetPath 换路径后重来：在途包重新排队，拥塞窗口、RTT 与 MTU 阶梯都按新路径算。
+// 调用方持有 sendMu，并先更新对端地址，MTU 记忆才能记到新路径上。
+func (s *sender) resetPath() {
+	retransmit := make([]outFrame, 0, len(s.inFlight.packets))
+	for _, packet := range s.inFlight.clear() {
+		for index := range packet.frames {
+			frame := packet.frames[index]
+			if retransmittable(frame.payload[0] & frameTypeMask) {
+				frame.kind = frameData
+				retransmit = append(retransmit, frame)
+				continue
+			}
+			frame.release()
+		}
+	}
+	if len(retransmit) > 0 {
+		s.data = append(retransmit, s.data...)
+	}
+	s.probes = 0
+	s.probeSince = time.Time{}
+	s.mtuQueued = false
+	s.probeSize = 0
+	s.mtu = mtuState{}
+	s.mtu.init(mtuMin, s.conn.options.MTU, s.conn.RemoteAddr(), s.loadMTU())
+	s.rtt = rttEstimator{}
+	s.cc = newCongestionController()
+	s.cc.SetMinRTTProvider(&s.rtt)
+	s.lastSentAt = time.Time{}
+	s.keepAliveAt = time.Time{}
+	s.idleAt = time.Now().Add(s.conn.options.IdleTimeout)
+}
+
 func (s *sender) payloadSize() int {
 	return s.mtu.size - headerLen - tagLen
 }

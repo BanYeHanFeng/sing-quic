@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -214,6 +214,52 @@ func TestClientRetriesDialAfterNetworkChange(t *testing.T) {
 	serverConn := handler.connection(t, ctx)
 	if serverConn.destination.String() != "example.com:80" {
 		t.Fatalf("the service was asked for %v", serverConn.destination)
+	}
+}
+
+// 网络变化后会话换到新接口继续用：应用手上的连接不会收到错误。
+func TestClientMigratesSessionOnNetworkChange(t *testing.T) {
+	client, handler := testSetup(t, "password")
+	ctx := testContext(t, 20*time.Second)
+	conn, err := client.DialConn(ctx, M.ParseSocksaddr("example.com:80"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	serverConn := handler.connection(t, ctx)
+	_, err = conn.Write([]byte("before"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	readTestPayload(t, serverConn.conn, 6)
+
+	client.Reset()
+	_, err = conn.Write([]byte("after!"))
+	if err != nil {
+		t.Fatalf("write after the network change: %v", err)
+	}
+	readTestPayload(t, serverConn.conn, 6)
+
+	// 迁移不新建会话：服务端手上的还是同一条连接，读到的数据接着往下走。
+	_, err = serverConn.conn.Write([]byte("reply"))
+	if err != nil {
+		t.Fatalf("the server could not write after the migration: %v", err)
+	}
+	readTestPayload(t, conn, 5)
+	select {
+	case extra := <-handler.connections:
+		_ = extra.conn.Close()
+		t.Fatal("the migration established a second session")
+	default:
+	}
+}
+
+func readTestPayload(t *testing.T, conn net.Conn, size int) {
+	t.Helper()
+	read := make([]byte, size)
+	_, err := io.ReadFull(conn, read)
+	if err != nil {
+		t.Fatalf("read %d bytes: %v", size, err)
 	}
 }
 
@@ -504,45 +550,25 @@ func readFull(conn net.Conn, p []byte) (int, error) {
 	return read, nil
 }
 
-func TestResetRedials(t *testing.T) {
+// 网络变化后新连接落在同一条会话上：不重新握手，服务端看到的源地址不变。
+func TestResetReusesTheSession(t *testing.T) {
 	client, handler := testSetup(t, "password")
 	ctx := testContext(t, 20*time.Second)
 	first, err := client.DialConn(ctx, M.ParseSocksaddr("example.com:80"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = handler.connection(t, ctx)
+	defer first.Close()
+	firstServer := handler.connection(t, ctx)
 	client.Reset()
 	second, err := client.DialConn(ctx, M.ParseSocksaddr("example.com:81"))
 	if err != nil {
-		t.Fatalf("the client did not redial after reset: %v", err)
+		t.Fatalf("the client did not connect after the network change: %v", err)
 	}
 	defer second.Close()
-	defer first.Close()
-	_ = handler.connection(t, ctx)
-}
-
-// 客户端换网卡只是本地事件：服务端看到的应当是正常关闭。
-func TestResetIsANormalClose(t *testing.T) {
-	client, handler := testSetup(t, "password")
-	ctx := testContext(t, 20*time.Second)
-	packetConn, err := client.ListenPacket(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer packetConn.Close()
-	if _, err = packetConn.WriteTo([]byte("query"), M.ParseSocksaddr("1.1.1.1:53")); err != nil {
-		t.Fatal(err)
-	}
-	serverConn := handler.packetConnection(t, ctx)
-	client.Reset()
-	select {
-	case cause := <-serverConn.closed:
-		if cause == nil || !errors.Is(cause, net.ErrClosed) {
-			t.Fatalf("the server saw %v", cause)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the server did not notice the reset")
+	secondServer := handler.connection(t, ctx)
+	if firstServer.source.String() != secondServer.source.String() {
+		t.Fatalf("the connections came from %v and %v", firstServer.source, secondServer.source)
 	}
 }
 
