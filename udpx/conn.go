@@ -417,7 +417,7 @@ func (c *Conn) recvLoop() {
 				return
 			}
 			if isClosed(err) {
-				c.shutdown(err, false)
+				c.shutdown(net.ErrClosed, false)
 				return
 			}
 			continue
