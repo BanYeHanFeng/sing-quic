@@ -1,6 +1,18 @@
 package udpio
 
-import "net"
+import (
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"time"
+)
+
+// writeStallTimeout 是单次写批次的兜底超时。
+//
+// socket 不可写（接口消失、设备队列排空失败）时 raw.Write 会一直等在可写事件上，
+// 没有这个上限发送循环就再也回不来，连接既发不出包也走不到超时收尾。
+const writeStallTimeout = 2 * time.Second
 
 type Packet struct {
 	Data []byte
@@ -63,12 +75,20 @@ func (c *plainConn) ReadPacket(buffer []byte) (Packet, error) {
 
 func (c *plainConn) WritePackets(packets []Packet) (int, error) {
 	for index, packet := range packets {
+		_ = c.SetWriteDeadline(time.Now().Add(writeStallTimeout))
 		_, err := c.WriteTo(packet.Data, packet.Addr)
 		if err != nil {
-			return index, err
+			return index, wrapStall(err)
 		}
 	}
 	return len(packets), nil
 }
 
 func (c *plainConn) Offload() (bool, bool) { return false, false }
+
+func wrapStall(err error) error {
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return fmt.Errorf("udpio: write stalled: %w", err)
+	}
+	return err
+}
