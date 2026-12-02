@@ -3,9 +3,11 @@ package udpx
 import (
 	"bytes"
 	"encoding/json"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -297,5 +299,72 @@ func TestTraceCongestionStateOnlyOnChange(t *testing.T) {
 	}
 	if count == 0 {
 		t.Fatal("the trace has no congestion state event")
+	}
+}
+
+// mtuLimitedConn 让 socket 像小 MTU 的路径那样拒收过大的数据报。
+type mtuLimitedConn struct {
+	net.PacketConn
+	limit int
+}
+
+func (c *mtuLimitedConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if len(p) > c.limit {
+		return 0, syscall.EMSGSIZE
+	}
+	return c.PacketConn.WriteTo(p, addr)
+}
+
+func TestTraceRecordsRefusedPackets(t *testing.T) {
+	dir := t.TempDir()
+	const limit = 1232
+	credential := NewCredential("password")
+	listenerConn := udpConn(t)
+	_, peers := testListen(t, listenerConn, credential, Options{Trace: TraceOptions{Dir: dir}})
+	client := testDial(t, testContext(t, 10*time.Second), &mtuLimitedConn{PacketConn: udpConn(t), limit: limit}, listenerConn.LocalAddr(), credential, Options{Trace: TraceOptions{Dir: dir}})
+	server := testAccept(t, testContext(t, 5*time.Second), peers)
+	ctx := testContext(t, 5*time.Second)
+	stream, err := client.OpenStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted, err := server.AcceptStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := testPayload(4096)
+	_, err = stream.Write(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readAll(t, accepted, len(payload))
+	_ = client.CloseWithError(nil)
+	_ = server.CloseWithError(nil)
+
+	_, clientRecords := readTrace(t, dir, "client")
+	var refused tracePacketDropped
+	for _, record := range clientRecords {
+		if record.Name != "transport:packet_dropped" {
+			continue
+		}
+		err = json.Unmarshal(record.Data, &refused)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if refused.Trigger == "message_too_long" {
+			break
+		}
+	}
+	if refused.Trigger != "message_too_long" {
+		t.Fatalf("the refusal is traced as %q", refused.Trigger)
+	}
+	sent := tracePackets(t, clientRecords, "transport:packet_sent")
+	if len(sent) == 0 {
+		t.Fatal("the client traced no sent packets")
+	}
+	for _, packet := range sent {
+		if packet.Raw.Length > limit {
+			t.Fatalf("a %d byte packet was traced as sent, the socket refuses anything above %d", packet.Raw.Length, limit)
+		}
 	}
 }
