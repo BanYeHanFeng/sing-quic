@@ -20,6 +20,7 @@ const (
 type sentPacket struct {
 	sentAt       time.Time
 	frames       []outFrame
+	traced       []traceFrame
 	data         []byte
 	size         int
 	packetNumber uint32

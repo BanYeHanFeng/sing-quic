@@ -72,8 +72,11 @@ func (c *Conn) sendLoop() {
 // write 发出本批包。EMSGSIZE 说明路径装不下：丢弃探测候选或下调 MTU，帧放回队列重发。
 //
 // 整批写可能只写出一部分，回队只针对失败位置之后的包；已经发出的包不再重复。
+// trace 在这里按 socket 的反馈记账：写出去的才算 packet_sent，其余记丢弃，
+// 否则 qlog 里会出现从未离开本机的包，事后排查会被带偏。
 func (c *Conn) write(packets []udpio.Packet) error {
 	written, err := c.io.WritePackets(packets)
+	c.traceBatch(written, err)
 	if err == nil {
 		return nil
 	}
@@ -94,6 +97,7 @@ func (c *Conn) write(packets []udpio.Packet) error {
 		c.sendMu.Unlock()
 		c.logDebug("mtu ", candidate, " too large for the path")
 		c.tracer.record("udpx:mtu_probe", traceMTUProbe{Candidate: candidate})
+		c.wake()
 		return nil
 	}
 	refused := s.mtu.size
@@ -108,7 +112,43 @@ func (c *Conn) write(packets []udpio.Packet) error {
 	c.logDebug("mtu ", refused, " refused by the socket, mtu now ", next)
 	c.tracer.record("udpx:mtu_probe", traceMTUProbe{Candidate: refused})
 	c.tracer.record("recovery:mtu_updated", traceMTU{MTU: next})
+	c.wake()
 	return nil
+}
+
+// traceFrames 在打包时取帧信息：帧缓冲在写出前后就可能被确认回收，事后读会读到别人的数据。
+func (s *sender) traceFrames(frames []outFrame) []traceFrame {
+	if s.conn.tracer == nil {
+		return nil
+	}
+	traced := make([]traceFrame, len(frames))
+	for index := range frames {
+		traced[index] = traceFrameOf(frames[index].payload)
+	}
+	return traced
+}
+
+// traceBatch 记录本批的结局：written 之前的包进了 socket，之后的留在本机。
+func (c *Conn) traceBatch(written int, cause error) {
+	if c.tracer == nil {
+		return
+	}
+	trigger := ""
+	if cause != nil {
+		trigger = "write_failed"
+		if isMessageTooLong(cause) {
+			trigger = "message_too_long"
+		}
+	}
+	for index, sent := range c.send.batch.sent {
+		header := tracePacketHeader{PacketType: "1RTT", PacketNumber: sent.packetNumber}
+		raw := tracePacketRaw{Length: sent.size}
+		if trigger == "" || index < written {
+			c.tracer.record("transport:packet_sent", tracePacket{Header: header, Raw: raw, Frames: sent.traced})
+			continue
+		}
+		c.tracer.record("transport:packet_dropped", tracePacketDropped{Header: header, Raw: raw, Trigger: trigger})
+	}
 }
 
 func isMessageTooLong(err error) bool {
@@ -293,6 +333,7 @@ func (s *sender) packPacket(now time.Time, frames []outFrame, ackEliciting bool)
 	sent := &sentPacket{
 		sentAt:       now,
 		frames:       frames,
+		traced:       s.traceFrames(frames),
 		data:         packet,
 		size:         length,
 		packetNumber: packetNumber,
@@ -312,17 +353,6 @@ func (s *sender) packPacket(now time.Time, frames []outFrame, ackEliciting bool)
 		sent.sendState = s.cc.OnPacketSent(now, priorInFlight, congestion.PacketNumber(packetNumber), congestion.ByteCount(length))
 	}
 	s.batch.sent = append(s.batch.sent, sent)
-	if s.conn.tracer != nil {
-		traced := make([]traceFrame, len(frames))
-		for index := range frames {
-			traced[index] = traceFrameOf(frames[index].payload)
-		}
-		s.conn.tracer.record("transport:packet_sent", tracePacket{
-			Header: tracePacketHeader{PacketType: "1RTT", PacketNumber: packetNumber},
-			Raw:    tracePacketRaw{Length: length},
-			Frames: traced,
-		})
-	}
 	return true
 }
 
