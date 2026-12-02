@@ -45,6 +45,7 @@ func run() error {
 		IdleTimeout:     time.Minute,
 		KeepAlivePeriod: 10 * time.Second,
 		MTU:             *mtu,
+		MTUCache:        udpx.NewMTUCache(),
 		Trace:           udpx.TraceOptions{Dir: *trace, Capacity: *traceCapacity},
 	}
 	if *debug {

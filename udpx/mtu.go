@@ -3,6 +3,7 @@ package udpx
 import (
 	"net"
 	"slices"
+	"sync"
 	"time"
 )
 
@@ -27,6 +28,42 @@ func mtuCandidatesFor(remote net.Addr) []int {
 	return slices.Clone(mtuCandidatesIPv4)
 }
 
+// MTUCache 记住每个对端上次确证可用的 MTU：新会话把它排在探测阶梯最前面，
+// 一次往返就能按它发数据，而不是每个会话都从 1452 起跳、白等一个探测超时。
+type MTUCache struct {
+	mu     sync.Mutex
+	values map[string]int
+}
+
+func NewMTUCache() *MTUCache {
+	return &MTUCache{values: make(map[string]int)}
+}
+
+// mtuCacheKey 只按 IP 记：MTU 是路径属性，和端口、连接都没有关系。
+func mtuCacheKey(remote net.Addr) string {
+	udpAddr, isUDPAddr := remote.(*net.UDPAddr)
+	if isUDPAddr && udpAddr.IP != nil {
+		return udpAddr.IP.String()
+	}
+	return remote.String()
+}
+
+func (c *MTUCache) load(remote net.Addr) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.values[mtuCacheKey(remote)]
+}
+
+func (c *MTUCache) store(remote net.Addr, mtu int) {
+	if mtu <= mtuMin {
+		return
+	}
+	key := mtuCacheKey(remote)
+	c.mu.Lock()
+	c.values[key] = mtu
+	c.mu.Unlock()
+}
+
 // mtuState 的字段只在 sendMu 下访问。
 type mtuState struct {
 	size       int
@@ -38,12 +75,23 @@ type mtuState struct {
 	deadline  time.Time
 }
 
-func (m *mtuState) init(size, configured int, remote net.Addr) {
+func (m *mtuState) init(size, configured int, remote net.Addr, remembered int) {
 	m.size = size
 	if configured > 0 {
 		return
 	}
 	m.candidates = mtuCandidatesFor(remote)
+	if !slices.Contains(m.candidates, remembered) {
+		return
+	}
+	ordered := make([]int, 0, len(m.candidates))
+	ordered = append(ordered, remembered)
+	for _, candidate := range m.candidates {
+		if candidate != remembered {
+			ordered = append(ordered, candidate)
+		}
+	}
+	m.candidates = ordered
 }
 
 func (m *mtuState) next(current int) (int, bool) {

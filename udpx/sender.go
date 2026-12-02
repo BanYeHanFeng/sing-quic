@@ -114,7 +114,7 @@ type sender struct {
 
 func (s *sender) init(conn *Conn, mtu int) {
 	s.conn = conn
-	s.mtu.init(mtu, conn.options.MTU, conn.RemoteAddr())
+	s.mtu.init(mtu, conn.options.MTU, conn.RemoteAddr(), s.loadMTU())
 	s.batch = newBatch()
 	s.recv = newConnectionReceiveWindow()
 	s.sendLimit = initialConnectionWindow
@@ -389,5 +389,22 @@ func (s *sender) stepDown() bool {
 		return false
 	}
 	s.mtu.size = next
+	s.rememberMTU()
 	return true
+}
+
+// loadMTU 取上一条会话给这个对端留下的可用 MTU。
+func (s *sender) loadMTU() int {
+	if s.conn.options.MTUCache == nil {
+		return 0
+	}
+	return s.conn.options.MTUCache.load(s.conn.RemoteAddr())
+}
+
+// rememberMTU 只在确证之后记账：探测被确认或 socket 拒收都是硬证据，
+// 探测丢包不下调记忆值，免得一次随机丢包把路径永久锁在小包上。
+func (s *sender) rememberMTU() {
+	if cache := s.conn.options.MTUCache; cache != nil {
+		cache.store(s.conn.RemoteAddr(), s.mtu.size)
+	}
 }
