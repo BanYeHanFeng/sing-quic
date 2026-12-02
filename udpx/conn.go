@@ -49,6 +49,9 @@ type Options struct {
 
 	MTU int
 
+	// MTUCache 让新会话先验证上次用过的 MTU，nil 表示每次都从默认阶梯开始。
+	MTUCache *MTUCache
+
 	Logger logger.Logger
 
 	Trace TraceOptions

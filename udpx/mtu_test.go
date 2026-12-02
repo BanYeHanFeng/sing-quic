@@ -36,9 +36,39 @@ func TestMTUStepDown(t *testing.T) {
 
 func TestMTUFixed(t *testing.T) {
 	var state mtuState
-	state.init(1200, 1280, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	state.init(1200, 1280, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}, 0)
 	if _, loaded := state.next(1200); loaded {
 		t.Fatal("a fixed mtu was probed")
+	}
+}
+
+// 上一条会话确证过的值排在阶梯最前面，一次往返就能用上它。
+func TestMTURememberedCandidateFirst(t *testing.T) {
+	var state mtuState
+	state.init(1200, 0, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}, 1352)
+	if candidate, loaded := state.next(1200); !loaded || candidate != 1352 {
+		t.Fatalf("the remembered mtu probed as %d", candidate)
+	}
+	state.dropValue(1352)
+	if candidate, loaded := state.next(1200); !loaded || candidate != mtuIPv4 {
+		t.Fatalf("the ladder continued at %d", candidate)
+	}
+}
+
+func TestMTUCacheRemembersPerAddress(t *testing.T) {
+	cache := NewMTUCache()
+	phone := &net.UDPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 1234}
+	moved := &net.UDPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 4321}
+	cache.store(phone, 0)
+	if remembered := cache.load(phone); remembered != 0 {
+		t.Fatalf("the smallest mtu was remembered as %d", remembered)
+	}
+	cache.store(phone, 1352)
+	if remembered := cache.load(moved); remembered != 1352 {
+		t.Fatalf("the same address on another port loaded %d", remembered)
+	}
+	if remembered := cache.load(&net.UDPAddr{IP: net.IPv4(10, 0, 0, 2), Port: 1234}); remembered != 0 {
+		t.Fatalf("another peer loaded %d", remembered)
 	}
 }
 

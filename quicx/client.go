@@ -75,6 +75,7 @@ func NewClient(options ClientOptions) (*Client, error) {
 			IdleTimeout:     options.IdleTimeout,
 			KeepAlivePeriod: options.Heartbeat,
 			MTU:             options.MTU,
+			MTUCache:        udpx.NewMTUCache(),
 			Trace:           udpx.TraceOptions{Dir: options.Trace.Path, Capacity: options.Trace.Capacity},
 			Logger:          options.Logger,
 		},

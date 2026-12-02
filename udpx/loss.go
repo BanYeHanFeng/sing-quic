@@ -176,6 +176,7 @@ func (s *sender) mtuConfirmed(ack ack) {
 		return
 	}
 	s.mtu.size = candidate
+	s.rememberMTU()
 	s.conn.logDebug("mtu confirmed ", candidate)
 	s.conn.tracer.record("recovery:mtu_updated", traceMTU{MTU: candidate})
 }
