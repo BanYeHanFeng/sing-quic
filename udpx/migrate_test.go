@@ -5,6 +5,8 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -167,6 +169,67 @@ func TestMigrateAcrossAddresses(t *testing.T) {
 		t.Fatal(err)
 	}
 	readAll(t, stream, len(payload))
+}
+
+// failingSocket 在路径「断掉」之后拒绝写出，模拟 network is unreachable。
+type failingSocket struct {
+	net.PacketConn
+	failing atomic.Bool
+}
+
+func (c *failingSocket) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if c.failing.Load() {
+		return 0, syscall.ENETUNREACH
+	}
+	return c.PacketConn.WriteTo(p, addr)
+}
+
+// 路径失效时先换路径再继续，而不是把会话断掉。
+func TestPathFailureMigrates(t *testing.T) {
+	credential := NewCredential("password")
+	listenerConn := udpConn(t)
+	listener, peers := testListen(t, listenerConn, credential, Options{MTU: mtuIPv4})
+	defer listener.Close()
+	ctx := testContext(t, 20*time.Second)
+	socket := &failingSocket{PacketConn: udpConn(t)}
+	migrated := make(chan struct{}, 1)
+	client := testDial(t, ctx, socket, listenerConn.LocalAddr(), credential, Options{
+		MTU: mtuIPv4,
+		Migrate: func(conn *Conn) error {
+			select {
+			case migrated <- struct{}{}:
+			default:
+			}
+			return conn.Migrate(udpConn(t), listenerConn.LocalAddr())
+		},
+	})
+	server := testAccept(t, ctx, peers)
+	stream, err := client.OpenStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted, err := server.AcceptStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := testPayload(4096)
+	_, err = stream.Write(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readAll(t, accepted, len(payload))
+
+	socket.failing.Store(true)
+	_, err = stream.Write(payload)
+	if err != nil {
+		t.Fatalf("write on a dead path: %v", err)
+	}
+	readAll(t, accepted, len(payload))
+	select {
+	case <-migrated:
+	default:
+		t.Fatal("the dead path did not request a migration")
+	}
 }
 
 func TestMigrateUnderLoad(t *testing.T) {

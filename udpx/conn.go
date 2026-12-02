@@ -7,6 +7,7 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/sagernet/sing-quic/udpx/internal/udpio"
@@ -51,6 +52,10 @@ type Options struct {
 
 	// MTUCache 让新会话先验证上次用过的 MTU，nil 表示每次都从默认阶梯开始。
 	MTUCache *MTUCache
+
+	// Migrate 在路径失效时由发送循环请求换一条新路径：返回 nil 表示已经换好，
+	// 连接与流继续用。nil 表示这条连接不支持迁移。
+	Migrate func(conn *Conn) error
 
 	Logger logger.Logger
 
@@ -519,4 +524,14 @@ func isTimeout(err error) bool {
 
 func isClosed(err error) bool {
 	return errors.Is(err, net.ErrClosed)
+}
+
+// isPathFailure 报告写失败的包是不是因为这条路径没了，只有这种情况值得换路径重试。
+func isPathFailure(err error) bool {
+	return errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.ENETUNREACH) ||
+		errors.Is(err, syscall.ENETDOWN) ||
+		errors.Is(err, syscall.EHOSTUNREACH) ||
+		errors.Is(err, syscall.EBADF) ||
+		errors.Is(err, syscall.ENOTSOCK)
 }
