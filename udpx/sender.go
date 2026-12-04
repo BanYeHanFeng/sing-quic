@@ -1,7 +1,6 @@
 package udpx
 
 import (
-	"net"
 	"sync"
 	"time"
 
@@ -110,8 +109,6 @@ type sender struct {
 	probeSize       int
 	mtuQueued       bool
 	datagramMessage uint16
-	closing         bool
-	cause           error
 }
 
 func (s *sender) init(conn *Conn, mtu int) {
@@ -165,25 +162,17 @@ func (s *sender) payloadSize() int {
 	return s.mtu.size - headerLen - tagLen
 }
 
-// queueData 入队一个需要对端确认的帧；连接已 closing 时丢弃。
+// queueData 入队一个需要对端确认的帧；连接已经结束时不收。
 func (s *sender) queueData(frame outFrame) {
-	if s.closing {
+	if s.conn.ctx.Err() != nil {
 		frame.release()
 		return
 	}
 	s.data = append(s.data, frame)
 }
 
-// fail 记录致命原因，通知对端（可选），丢弃排队与在途的帧。幂等，不等待。
-func (s *sender) fail(cause error, notifyPeer bool) bool {
-	if s.closing {
-		return false
-	}
-	if cause == nil {
-		cause = net.ErrClosed
-	}
-	s.closing = true
-	s.cause = cause
+// discard 丢弃排队与在途的帧。
+func (s *sender) discard() {
 	releaseFrames(s.data)
 	s.data = nil
 	releaseFrames(s.control)
@@ -191,15 +180,6 @@ func (s *sender) fail(cause error, notifyPeer bool) bool {
 	for _, packet := range s.inFlight.clear() {
 		releaseFrames(packet.frames)
 	}
-	if notifyPeer {
-		s.control = append(s.control, outFrame{payload: appendCloseFrame(nil, closeCodeOf(cause))})
-	}
-	return true
-}
-
-// idle 队列已排空，发送循环可以退出。
-func (s *sender) idle() bool {
-	return s.closing && len(s.control) == 0 && len(s.data) == 0
 }
 
 // pending 队首有可以发的帧，此时只差 pacing。
@@ -228,12 +208,6 @@ func (s *sender) sendable(now time.Time) bool {
 }
 
 func (s *sender) runTimers(now time.Time) error {
-	if s.closing {
-		if !s.ackAt.IsZero() && !now.Before(s.ackAt) {
-			s.enqueueAck(now)
-		}
-		return nil
-	}
 	c := s.conn
 	activeStreams := c.activeStreams()
 	if !now.Before(s.idleAt) {

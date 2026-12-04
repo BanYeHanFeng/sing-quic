@@ -81,7 +81,7 @@ func (l *Listener) shutdown(cause error) {
 		l.hellos = make(map[connectionID]*helloAnswer)
 		l.mu.Unlock()
 		for _, c := range conns {
-			c.shutdown(cause, false)
+			c.close(cause, false)
 		}
 	})
 }
@@ -197,20 +197,20 @@ func (l *Listener) completeHandshake(clientConnID connectionID, answer *helloAns
 	}
 	c.handler = l.options.NewHandler(c)
 	if c.handler == nil {
-		c.finish(E.New("the handler rejected the connection"))
+		c.close(E.New("the handler rejected the connection"), false)
 		l.forgetHello(clientConnID, answer)
 		return
 	}
 	go c.sendLoop()
 	if !l.add(c) {
-		c.shutdown(net.ErrClosed, false)
+		c.close(net.ErrClosed, false)
 		l.forgetHello(clientConnID, answer)
 		return
 	}
 	serverHello := bytes.Clone(handshake.hello())
 	_, err = l.socket.WriteTo(serverHello, source)
 	if err != nil {
-		c.shutdown(err, false)
+		c.close(err, false)
 		l.forgetHello(clientConnID, answer)
 		return
 	}
