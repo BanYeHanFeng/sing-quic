@@ -1,5 +1,7 @@
 package quicx
 
+import "github.com/sagernet/sing-quic/udpx"
+
 // TraceOptions 控制 qlog 输出。
 type TraceOptions struct {
 	// Path 是输出目录，空表示不记录。
@@ -9,14 +11,18 @@ type TraceOptions struct {
 	Capacity int
 }
 
-// channelEvent 是 qlog 里的 quicx 层事件，用来把通道与传输层对上。
+// channelEvent 是 qlog 里的 quicx 层事件：通道的建立、关闭与丢弃。
+// 每条 UDP 消息不再单独记事件，否则高包率下 qlog 配额全被它们吃掉。
 type channelEvent struct {
 	Channel     uint32 `json:"channel"`
+	Action      string `json:"action"`
 	Destination string `json:"destination,omitempty"`
 	Length      int    `json:"length,omitempty"`
 	Reason      string `json:"reason,omitempty"`
 }
 
-type sessionEvent struct {
-	Reason string `json:"reason"`
+func traceChannel(conn *udpx.Conn, event channelEvent) {
+	if conn.Tracing() {
+		conn.Trace("quicx:channel", event)
+	}
 }

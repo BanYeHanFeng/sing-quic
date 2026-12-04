@@ -133,7 +133,7 @@ func (s *Service[U]) newHandler() func(conn *udpx.Conn) udpx.Handler {
 			return nil
 		}
 		current := &serverSession[U]{
-			Service:    s,
+			service:    s,
 			requestCtx: auth.ContextWithUser(conn.Context(), user),
 			source:     M.SocksaddrFromNet(conn.RemoteAddr()),
 		}
@@ -143,8 +143,8 @@ func (s *Service[U]) newHandler() func(conn *udpx.Conn) udpx.Handler {
 }
 
 type serverSession[U comparable] struct {
-	*Service[U]
 	*session
+	service    *Service[U]
 	requestCtx context.Context
 	source     M.Socksaddr
 }
@@ -152,7 +152,7 @@ type serverSession[U comparable] struct {
 func (s *serverSession[U]) OnStream(conn *udpx.Conn, stream *udpx.Stream) {
 	if err := s.handleStream(stream); err != nil {
 		_ = stream.Close()
-		s.Service.logger.Debug(E.Cause(err, "handle stream request"))
+		s.service.logger.Debug(E.Cause(err, "handle stream request"))
 	}
 }
 
@@ -161,7 +161,7 @@ func (s *serverSession[U]) handleStream(stream *udpx.Stream) error {
 	if err != nil {
 		return err
 	}
-	s.handler.NewConnectionEx(s.requestCtx, &streamConn{
+	s.service.handler.NewConnectionEx(s.requestCtx, &streamConn{
 		stream:      stream,
 		destination: destination,
 	}, s.source.Unwrap(), destination, nil)
@@ -172,9 +172,10 @@ func (s *serverSession[U]) onUnknownChannel(channel uint32, message udpMessage) 
 	if !message.destination.IsValid() {
 		return
 	}
-	if s.session.buried(channel) {
-		s.conn.Trace("quicx:message_dropped", channelEvent{
+	if s.buried(channel) {
+		traceChannel(s.conn, channelEvent{
 			Channel:     channel,
+			Action:      "dropped",
 			Destination: message.destination.String(),
 			Length:      len(message.data),
 			Reason:      "dissociated",
@@ -182,12 +183,12 @@ func (s *serverSession[U]) onUnknownChannel(channel uint32, message udpMessage) 
 		return
 	}
 	conn := newChannelConn(s.requestCtx, s.session, channel)
-	if !s.session.addChannel(conn) {
+	if !s.addChannel(conn) {
 		conn.closeWithError(E.New("channel is unavailable"))
 		return
 	}
-	s.conn.Trace("quicx:channel_opened", channelEvent{Channel: channel, Destination: message.destination.String()})
+	traceChannel(s.conn, channelEvent{Channel: channel, Action: "opened", Destination: message.destination.String()})
 	conn.input(message)
-	ctx, packetConn := canceler.NewPacketConn(conn.context, conn, s.udpTimeout)
-	go s.handler.NewPacketConnectionEx(ctx, packetConn, s.source.Unwrap(), message.destination, nil)
+	ctx, packetConn := canceler.NewPacketConn(conn.context, conn, s.service.udpTimeout)
+	go s.service.handler.NewPacketConnectionEx(ctx, packetConn, s.source.Unwrap(), message.destination, nil)
 }

@@ -4,50 +4,35 @@ import (
 	"context"
 	"encoding/binary"
 	"sync"
-	"time"
 
 	"github.com/sagernet/sing-quic/udpx"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 )
 
-const channelTombstoneTTL = 30 * time.Second
+const tombstoneCount = 64
 
-// channelTombstones 记住已关闭的通道号，防止关闭前发出的数据包乱序到达时把通道重新建出来。
-//
-// 记录按代保留：当前代至少留一个 TTL，最多两个 TTL，轮换时整代丢弃，不做逐条清理。
+// channelTombstones 记住最近关闭的通道号，防止关闭前发出的数据包乱序到达时把通道重新建出来。
+// 通道号由客户端顺序分配，乱序窗口是 RTT 量级，记最近 64 个就够。
 type channelTombstones struct {
-	current  map[uint32]struct{}
-	previous map[uint32]struct{}
-	rotated  time.Time
+	ids    [tombstoneCount]uint32
+	next   int
+	buried int
 }
 
-func (t *channelTombstones) bury(id uint32, now time.Time) {
-	t.rotate(now)
-	if t.current == nil {
-		t.current = make(map[uint32]struct{})
-	}
-	t.current[id] = struct{}{}
+func (t *channelTombstones) bury(id uint32) {
+	t.ids[t.next] = id
+	t.next = (t.next + 1) % tombstoneCount
+	t.buried = min(t.buried+1, tombstoneCount)
 }
 
-func (t *channelTombstones) buried(id uint32, now time.Time) bool {
-	if _, loaded := t.current[id]; loaded {
-		return true
+func (t *channelTombstones) contains(id uint32) bool {
+	for index := range t.buried {
+		if t.ids[index] == id {
+			return true
+		}
 	}
-	if now.Sub(t.rotated) >= channelTombstoneTTL {
-		return false
-	}
-	_, loaded := t.previous[id]
-	return loaded
-}
-
-func (t *channelTombstones) rotate(now time.Time) {
-	if !t.rotated.IsZero() && now.Sub(t.rotated) < channelTombstoneTTL {
-		return
-	}
-	t.previous = t.current
-	t.current = make(map[uint32]struct{})
-	t.rotated = now
+	return false
 }
 
 // session 是一条连接上的 UDP 通道表，同时是 udpx 的事件接收方。
@@ -106,7 +91,6 @@ func (s *session) OnStream(conn *udpx.Conn, stream *udpx.Stream) {
 }
 
 func (s *session) OnClose(conn *udpx.Conn, cause error) {
-	conn.Trace("quicx:session_closed", sessionEvent{Reason: cause.Error()})
 	if udpx.IsNormalClose(cause) {
 		s.logger.Debug("QUICX session ", s.label, " closed: ", cause)
 	} else {
@@ -132,7 +116,7 @@ func (s *session) addChannel(conn *channelConn) bool {
 		return false
 	default:
 	}
-	if s.tombstones.buried(conn.channel, time.Now()) {
+	if s.tombstones.contains(conn.channel) {
 		return false
 	}
 	if _, loaded := s.channels[conn.channel]; loaded {
@@ -146,7 +130,7 @@ func (s *session) addChannel(conn *channelConn) bool {
 func (s *session) buried(id uint32) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.tombstones.buried(id, time.Now())
+	return s.tombstones.contains(id)
 }
 
 // buryChannel 记住刚关闭的通道号，须在持有 s.mu 时调用。
@@ -154,7 +138,7 @@ func (s *session) buryChannel(id uint32) {
 	if s.newChannel == nil {
 		return
 	}
-	s.tombstones.bury(id, time.Now())
+	s.tombstones.bury(id)
 }
 
 func (s *session) openChannel(ctx context.Context) (*channelConn, error) {
@@ -171,16 +155,11 @@ func (s *session) openChannel(ctx context.Context) (*channelConn, error) {
 	conn := newChannelConn(ctx, s, id)
 	s.channels[id] = conn
 	s.mu.Unlock()
-	s.conn.Trace("quicx:channel_opened", channelEvent{Channel: id})
+	traceChannel(s.conn, channelEvent{Channel: id, Action: "opened"})
 	return conn, nil
 }
 
 func (s *session) dispatch(id uint32, message udpMessage) {
-	s.conn.Trace("quicx:message_received", channelEvent{
-		Channel:     id,
-		Destination: message.destination.String(),
-		Length:      len(message.data),
-	})
 	conn := s.channel(id)
 	if conn != nil {
 		conn.input(message)
@@ -190,8 +169,9 @@ func (s *session) dispatch(id uint32, message udpMessage) {
 		s.newChannel(id, message)
 		return
 	}
-	s.conn.Trace("quicx:message_dropped", channelEvent{
+	traceChannel(s.conn, channelEvent{
 		Channel:     id,
+		Action:      "dropped",
 		Destination: message.destination.String(),
 		Length:      len(message.data),
 		Reason:      "unknown_channel",
@@ -205,7 +185,7 @@ func (s *session) dissociate(id uint32) {
 	s.buryChannel(id)
 	s.mu.Unlock()
 	if loaded {
-		s.conn.Trace("quicx:channel_closed", channelEvent{Channel: id, Reason: "dissociate"})
+		traceChannel(s.conn, channelEvent{Channel: id, Action: "closed", Reason: "dissociate"})
 		conn.closeWithError(E.New("remote closed"))
 	}
 }

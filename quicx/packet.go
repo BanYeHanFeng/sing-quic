@@ -130,16 +130,15 @@ func (c *channelConn) write(destination M.Socksaddr, payload []byte) error {
 	if !destination.IsValid() {
 		return E.New("invalid destination address")
 	}
-	message := udpMessage{destination: destination, data: payload}
-	err := c.session.conn.SendDatagram(message.pack(c.channel))
+	message, err := udpMessage{destination: destination, data: payload}.pack(c.channel)
+	if err != nil {
+		return E.Cause(err, "pack message")
+	}
+	err = c.session.conn.SendDatagram(message.Bytes())
+	message.Release()
 	if err != nil {
 		return E.Cause(err, "send message")
 	}
-	c.session.conn.Trace("quicx:message_sent", channelEvent{
-		Channel:     c.channel,
-		Destination: destination.String(),
-		Length:      len(payload),
-	})
 	return nil
 }
 
@@ -147,8 +146,9 @@ func (c *channelConn) input(message udpMessage) {
 	select {
 	case c.messages <- message:
 	default:
-		c.session.conn.Trace("quicx:message_dropped", channelEvent{
+		traceChannel(c.session.conn, channelEvent{
 			Channel:     c.channel,
+			Action:      "dropped",
 			Destination: message.destination.String(),
 			Length:      len(message.data),
 			Reason:      "queue_full",
@@ -169,7 +169,7 @@ func (c *channelConn) Close() error {
 		if !registered {
 			return
 		}
-		c.session.conn.Trace("quicx:channel_closed", channelEvent{Channel: c.channel, Reason: "local"})
+		traceChannel(c.session.conn, channelEvent{Channel: c.channel, Action: "closed", Reason: "local"})
 		_ = c.session.conn.SendDatagram(packChannel(c.channel, CommandDissociate))
 	})
 	return nil
