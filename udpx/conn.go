@@ -50,7 +50,7 @@ type Options struct {
 	// MTUCache 让新会话先验证上次用过的 MTU，nil 表示每次都从默认阶梯开始。
 	MTUCache *MTUCache
 
-	// NewPath 在路径失效时由发送循环调用：返回一条新拨的 socket 与它的对端地址，
+	// NewPath 由发送循环在路径失效或上层要求换路径时调用：返回一条新拨的 socket 与它的对端地址，
 	// 连接自己换过去，流与通道继续用。nil 表示这条连接不支持换路径。
 	NewPath func() (net.PacketConn, net.Addr, error)
 
@@ -115,6 +115,7 @@ type Conn struct {
 	cancel    context.CancelCauseFunc
 	closeOnce sync.Once
 	sendWake  chan struct{}
+	repath    atomic.Bool // 上层要求换路径，发送循环看到后去要一条新 socket
 
 	epoch       time.Time    // 连接建立的时刻，lastHeard 是相对它的偏移
 	lastHeard   atomic.Int64 // 最近一次收到对端包的时刻，发送循环据此算静默期限
@@ -357,16 +358,15 @@ func Dial(ctx context.Context, socket net.PacketConn, remote net.Addr, credentia
 	return c, nil
 }
 
-// Migrate 把连接换到新 socket 上：流与通道都保留，在途包重新排队，
-// MTU、拥塞窗口与 RTT 按新路径重来。新 socket 的所有权转移给连接，旧 socket 由连接关闭。
-func (c *Conn) Migrate(socket net.PacketConn, remote net.Addr) error {
-	if !c.ownsSocket {
-		return E.New("only the side that owns its socket can migrate")
+// Repath 请发送循环换一条路径：它向 Options.NewPath 要一条新 socket 换过去，
+// 流与通道都保留，在途包重新排队，MTU、拥塞窗口与 RTT 按新路径重来。
+// 网络接口变化时调用；没有配置 NewPath 时什么也不做。
+func (c *Conn) Repath() {
+	if c.options.NewPath == nil {
+		return
 	}
-	if socket == nil || remote == nil {
-		return E.New("missing migration target")
-	}
-	return c.setPath(socket, remote)
+	c.repath.Store(true)
+	c.wake()
 }
 
 // setPath 把连接换到 (socket, remote) 这条路径上：流与通道保留，在途包重新排队，

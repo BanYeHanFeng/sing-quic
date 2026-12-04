@@ -166,7 +166,13 @@ func TestMTUSurvivesMigration(t *testing.T) {
 	defer listener.Close()
 	link := newSimulatedLink(t, listenerConn.LocalAddr(), linkOptions{})
 	ctx := testContext(t, 20*time.Second)
-	client := testDial(t, ctx, udpConn(t), link.clientAddr(), credential, Options{MTU: mtu})
+	migrated := udpConn(t)
+	client := testDial(t, ctx, udpConn(t), link.clientAddr(), credential, Options{
+		MTU: mtu,
+		NewPath: func() (net.PacketConn, net.Addr, error) {
+			return migrated, link.clientAddr(), nil
+		},
+	})
 	defer client.CloseWithError(nil)
 	server := testAccept(t, ctx, peers)
 	transfer := func() {
@@ -202,9 +208,8 @@ func TestMTUSurvivesMigration(t *testing.T) {
 		_ = accepted.Close()
 	}
 	transfer()
-	if err := client.Migrate(udpConn(t), client.RemoteAddr()); err != nil {
-		t.Fatal(err)
-	}
+	client.Repath()
+	waitPath(t, client.Conn, migrated)
 	link.resetLargest()
 	transfer()
 	deadline := time.Now().Add(2 * time.Second)

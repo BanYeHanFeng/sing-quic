@@ -50,8 +50,6 @@ type Client struct {
 	generation uint64
 	closed     bool
 	dialGroup  singleflight.Group
-
-	migrateAccess sync.Mutex
 }
 
 func NewClient(options ClientOptions) (*Client, error) {
@@ -134,10 +132,7 @@ func (c *Client) dialSession(generation uint64) (*session, error) {
 		current = newSession(c.ctx, conn, c.logger, "to "+c.serverAddr.String(), c.forgetSession, nil)
 		return current
 	}
-	options.NewPath = func() (net.PacketConn, net.Addr, error) {
-		c.logger.Debug("QUICX path failed: server=", c.serverAddr)
-		return c.newPath()
-	}
+	options.NewPath = c.newPath
 	_, err = udpx.Dial(c.ctx, bindPacketConn(udpConn), remote, c.credential, options)
 	if err != nil {
 		_ = udpConn.Close()
@@ -215,7 +210,8 @@ func (c *Client) ListenPacket(ctx context.Context) (net.PacketConn, error) {
 	return current.openChannel(c.ctx)
 }
 
-// Reset 网络变化后把现有会话换到新接口上，流与通道都保留；迁移失败才丢掉会话重连。
+// Reset 网络变化后把现有会话换到新接口上，流与通道都保留；换不过去时旧路径继续用，
+// 真的断了由传输层收尾，下次连接再重新握手。
 func (c *Client) Reset() {
 	c.access.Lock()
 	c.generation++
@@ -225,36 +221,12 @@ func (c *Client) Reset() {
 		return
 	}
 	c.logger.Debug("QUICX network changed: server=", c.serverAddr)
-	go c.migrate(current)
-}
-
-func (c *Client) migrate(current *session) {
-	c.access.Lock()
-	active := c.session == current && !c.closed
-	c.access.Unlock()
-	if !active || current.conn.Context().Err() != nil {
-		return
-	}
-	dialStart := time.Now()
-	socket, remote, err := c.newPath()
-	if err == nil {
-		err = current.conn.Migrate(socket, remote)
-		if err != nil {
-			_ = socket.Close()
-		}
-	}
-	if err != nil {
-		c.logger.Error("QUICX migration failed: server=", c.serverAddr, " elapsed=", dialElapsed(dialStart), " error=", err)
-		current.closeWithError(net.ErrClosed)
-		return
-	}
-	c.logger.Debug("QUICX migrated: server=", c.serverAddr, " elapsed=", dialElapsed(dialStart))
+	current.conn.Repath()
 }
 
 // newPath 拨一条新的 UDP socket 交给连接换路径；返回错误表示这条路径换不过去。
+// 只有连接的发送循环会调用它，不需要再串行化。
 func (c *Client) newPath() (net.PacketConn, net.Addr, error) {
-	c.migrateAccess.Lock()
-	defer c.migrateAccess.Unlock()
 	udpConn, err := c.dialer.DialContext(c.ctx, "udp", c.serverAddr)
 	if err != nil {
 		return nil, nil, E.Cause(err, "dial transport")
