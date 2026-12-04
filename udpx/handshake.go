@@ -86,14 +86,7 @@ func (h *clientHandshake) hello() []byte {
 	return h.packet
 }
 
-func (h *clientHandshake) handleResponse(packet []byte) (handshakeResult, error) {
-	packetHeader, err := parseHeader(packet)
-	if err != nil {
-		return handshakeResult{}, err
-	}
-	if packetHeader.Type != packetTypeHandshake {
-		return handshakeResult{}, E.New("handshake answer has type ", int(packetHeader.Type))
-	}
+func (h *clientHandshake) handleResponse(packet []byte, packetHeader header) (handshakeResult, error) {
 	body := packet[headerLen:]
 	if len(body) != serverHelloBodyLen || body[0] != handshakeTagServer {
 		return handshakeResult{}, errHandshakePacket

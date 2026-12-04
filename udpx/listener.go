@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-quic/udpx/internal/udpio"
-
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 )
@@ -137,7 +136,7 @@ func (l *Listener) dispatch(packetHeader header, packet []byte, source net.Addr)
 	if c == nil {
 		return
 	}
-	_ = c.handlePacket(packet, source)
+	_ = c.handlePacket(packet, packetHeader, source)
 }
 
 func (l *Listener) handleHello(clientConnID connectionID, hello []byte, source net.Addr) {
@@ -240,7 +239,5 @@ func (l *Listener) add(c *Conn) bool {
 func (l *Listener) remove(connID connectionID) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if c, loaded := l.conns[connID]; loaded && c.localID == connID {
-		delete(l.conns, connID)
-	}
+	delete(l.conns, connID)
 }

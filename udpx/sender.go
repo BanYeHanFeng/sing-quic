@@ -1,6 +1,7 @@
 package udpx
 
 import (
+	"encoding/binary"
 	"net"
 	"sync"
 	"time"
@@ -19,18 +20,9 @@ var frameBufferPool = sync.Pool{
 	},
 }
 
-// frameKind 说明一帧在发送调度中的待遇。
-type frameKind uint8
-
-const (
-	frameData  frameKind = iota // 受拥塞窗口与 pacing 约束
-	frameProbe                  // PTO 重传：绕过拥塞窗口
-	frameMTU                    // MTU 探测：独占一个包
-)
-
+// outFrame 是排队或已在途的一帧。payload 的所有权跟着帧走：排队时归队列，打包后归包，
+// 确认或丢弃时由 release 归还缓冲池。
 type outFrame struct {
-	kind frameKind
-
 	payload []byte
 
 	buffer *[]byte
@@ -55,15 +47,6 @@ func releaseFrames(frames []outFrame) {
 	}
 }
 
-func (f outFrame) size() int {
-	return len(f.payload)
-}
-
-// isAck 说明这一帧是尚未发出的 ACK：后一次确认可以直接替换它，不必在同一个包里堆叠多帧。
-func (f outFrame) isAck() bool {
-	return len(f.payload) >= frameHeaderLen && f.payload[0]&frameTypeMask == frameTypeAck
-}
-
 func newStreamFrame(stream *Stream, offset uint64, fin bool, data []byte) outFrame {
 	buffer := frameBufferPool.Get().(*[]byte)
 	payload := appendStreamHeader((*buffer)[:0], stream.id, offset, fin, len(data))
@@ -76,17 +59,20 @@ func newStreamFrame(stream *Stream, offset uint64, fin bool, data []byte) outFra
 }
 
 // sender 的全部字段由 conn.sendMu 保护。
+//
+// 三条队列就是优先级：probe 与 retransmit 绕过拥塞窗口，fresh 受它约束。
+// ACK 与 MTU 探测不进队列，打包时按需生成。
 type sender struct {
 	conn *Conn
 
-	control []outFrame // ACK、CLOSE：不需要对端确认，不受拥塞窗口限制
-	data    []outFrame // 其余帧：一律需要对端确认
+	probe      []outFrame // PTO 探测重传：比其它重传先发
+	retransmit []outFrame // 丢包重传、换路径与写失败回队的帧
+	fresh      []outFrame // 新数据与流控帧
 
 	inFlight inFlight
 	batch    batch
 
-	// 连接级接收额度，以及名字取自对端的发送额度
-	recv      receiveWindow
+	// 名字取自对端的发送额度
 	sendLimit uint64
 	sendUsed  uint64
 
@@ -100,15 +86,10 @@ type sender struct {
 	probeSince time.Time
 	lastSentAt time.Time
 
-	ack   ackScheduler
-	ackAt time.Time
-
 	idleAt      time.Time
 	keepAliveAt time.Time
 
 	mtu             mtuState
-	probeSize       int
-	mtuQueued       bool
 	datagramMessage uint16
 }
 
@@ -116,113 +97,97 @@ func (s *sender) init(conn *Conn, mtu int) {
 	s.conn = conn
 	s.mtu.init(mtu, conn.options.MTU, conn.RemoteAddr(), s.loadMTU(conn.RemoteAddr()))
 	s.batch = newBatch()
-	s.recv = newConnectionReceiveWindow()
 	s.sendLimit = initialConnectionWindow
 	s.cc = newCongestionController()
 	s.cc.SetMinRTTProvider(&s.rtt)
-	s.idleAt = time.Now().Add(conn.options.IdleTimeout)
 }
 
 // resetPath 换路径后重来：在途包重新排队，拥塞窗口、RTT 与 MTU 阶梯都按新路径算。
 // 调用方持有 sendMu，并先更新对端地址，MTU 记忆才能记到新路径上。
 func (s *sender) resetPath(remote net.Addr) {
-	retransmit := make([]outFrame, 0, len(s.inFlight.packets))
 	for _, packet := range s.inFlight.clear() {
-		for index := range packet.frames {
-			frame := packet.frames[index]
-			if frame.message != nil {
-				requeueMessage(frame.message, &retransmit)
-				continue
-			}
-			if retransmittable(frame.payload[0] & frameTypeMask) {
-				frame.kind = frameData
-				retransmit = append(retransmit, frame)
-				continue
-			}
-			frame.release()
-		}
-	}
-	if len(retransmit) > 0 {
-		s.data = append(retransmit, s.data...)
+		s.requeueFrames(packet.takeFrames())
 	}
 	s.probes = 0
 	s.probeSince = time.Time{}
-	s.mtuQueued = false
-	s.probeSize = 0
 	s.mtu = mtuState{}
 	s.mtu.init(initialMTU(s.conn.options.MTU), s.conn.options.MTU, remote, s.loadMTU(remote))
 	s.rtt = rttEstimator{}
+	s.conn.smoothedRTT.Store(0)
 	s.cc = newCongestionController()
 	s.cc.SetMinRTTProvider(&s.rtt)
 	s.lastSentAt = time.Time{}
 	s.keepAliveAt = time.Time{}
-	s.idleAt = time.Now().Add(s.conn.options.IdleTimeout)
+	s.conn.lastHeard.Store(int64(time.Since(s.conn.epoch)))
 }
 
 func (s *sender) payloadSize() int {
 	return s.mtu.size - headerLen - tagLen
 }
 
-// queueData 入队一个需要对端确认的帧；连接已经结束时不收。
-func (s *sender) queueData(frame outFrame) {
+// queue 入队一个需要对端确认的新帧；连接已经结束时不收。
+func (s *sender) queue(frame outFrame) {
 	if s.conn.ctx.Err() != nil {
 		frame.release()
 		return
 	}
-	s.data = append(s.data, frame)
+	s.fresh = append(s.fresh, frame)
+}
+
+// requeueFrames 把已经在途过的帧放回重传队列。
+func (s *sender) requeueFrames(frames []outFrame) {
+	for index := range frames {
+		frame := frames[index]
+		switch {
+		case frame.message != nil:
+			requeueMessage(frame.message, &s.retransmit)
+		case frameTraitsOf[frame.payload[0]&frameTypeMask].retransmittable:
+			s.retransmit = append(s.retransmit, frame)
+		default:
+			frame.release()
+		}
+	}
 }
 
 // discard 丢弃排队与在途的帧。
 func (s *sender) discard() {
-	releaseFrames(s.data)
-	s.data = nil
-	releaseFrames(s.control)
-	s.control = nil
+	releaseFrames(s.probe)
+	s.probe = nil
+	releaseFrames(s.retransmit)
+	s.retransmit = nil
+	releaseFrames(s.fresh)
+	s.fresh = nil
 	for _, packet := range s.inFlight.clear() {
-		releaseFrames(packet.frames)
+		releaseFrames(packet.takeFrames())
 	}
 }
 
-// pending 队首有可以发的帧，此时只差 pacing。
+func (s *sender) queued() bool {
+	return len(s.probe) > 0 || len(s.retransmit) > 0 || len(s.fresh) > 0
+}
+
+// pending 有帧可以发，此时只差 pacing。
 func (s *sender) pending() bool {
-	if len(s.control) > 0 {
+	if len(s.probe) > 0 || len(s.retransmit) > 0 {
 		return true
 	}
-	if len(s.data) == 0 {
-		return false
-	}
-	if s.data[0].kind != frameData {
-		return true
-	}
-	return s.cc.CanSend(s.inFlight.bytes)
-}
-
-// sendable 现在能不能发：取帧与唤醒计算共用这一处判定。
-func (s *sender) sendable(now time.Time) bool {
-	if !s.pending() {
-		return false
-	}
-	if len(s.control) > 0 || s.data[0].kind != frameData {
-		return true
-	}
-	return s.cc.PacingWait(now) <= 0
+	return len(s.fresh) > 0 && s.cc.CanSend(s.inFlight.bytes)
 }
 
 func (s *sender) runTimers(now time.Time) error {
 	c := s.conn
 	activeStreams := c.activeStreams()
+	s.idleAt = c.heardAt().Add(c.options.IdleTimeout)
 	if !now.Before(s.idleAt) {
 		if activeStreams == 0 {
 			return ErrIdleTimeout
 		}
+		c.lastHeard.Store(int64(now.Sub(c.epoch)))
 		s.idleAt = now.Add(c.options.IdleTimeout)
 	}
 	s.cc.OnTimePassed(now)
-	if s.conn.tracer != nil {
+	if c.tracer.enabled {
 		s.recordCongestionState(s.cc.State().Mode)
-	}
-	if !s.ackAt.IsZero() && !now.Before(s.ackAt) {
-		s.enqueueAck(now)
 	}
 	if s.mtu.active && !now.Before(s.mtu.deadline) {
 		candidate, packetNumber := s.mtu.candidate, s.mtu.packet
@@ -239,8 +204,9 @@ func (s *sender) runTimers(now time.Time) error {
 		if s.keepAliveAt.IsZero() {
 			s.keepAliveAt = now.Add(keepAlive)
 		} else if !now.Before(s.keepAliveAt) {
-			if s.inFlight.len() == 0 && len(s.data) == 0 {
-				s.queueData(outFrame{payload: appendPingFrame(nil)})
+			// 在途还有包时不再补 PING：让 PTO 去发现对端已经不在了。
+			if s.inFlight.len() == 0 && !s.queued() {
+				s.queue(outFrame{payload: appendPingFrame(nil)})
 			}
 			s.keepAliveAt = now.Add(keepAlive)
 		}
@@ -248,7 +214,7 @@ func (s *sender) runTimers(now time.Time) error {
 		s.keepAliveAt = time.Time{}
 	}
 	if s.inFlight.len() > 0 && !now.Before(s.ptoDeadline()) {
-		if cause := s.probeLocked(now); cause != nil {
+		if cause := s.probeOldest(now); cause != nil {
 			return cause
 		}
 	}
@@ -261,12 +227,13 @@ func (s *sender) dropProbe(packetNumber uint64) {
 			continue
 		}
 		s.inFlight.remove(packet)
-		releaseFrames(packet.frames)
+		releaseFrames(packet.takeFrames())
 		return
 	}
 }
 
-func (s *sender) probeLocked(now time.Time) error {
+// probeOldest 在 PTO 到期时把最老的在途包重发一遍；连续探测都得不到应答就算对端消失。
+func (s *sender) probeOldest(now time.Time) error {
 	oldest := s.inFlight.oldest()
 	if oldest == nil {
 		return nil
@@ -284,20 +251,16 @@ func (s *sender) probeLocked(now time.Time) error {
 		Trigger: "pto_expired",
 	})
 	s.inFlight.remove(oldest)
-	var retransmit []outFrame
-	for index := range oldest.frames {
-		frame := oldest.frames[index]
-		if retransmittable(frame.payload[0] & frameTypeMask) {
-			frame.kind = frameProbe
-			retransmit = append(retransmit, frame)
-			continue
+	for _, frame := range oldest.takeFrames() {
+		if frameTraitsOf[frame.payload[0]&frameTypeMask].retransmittable {
+			s.probe = append(s.probe, frame)
+		} else {
+			frame.release()
 		}
-		frame.release()
 	}
-	if len(retransmit) == 0 {
-		retransmit = append(retransmit, outFrame{kind: frameProbe, payload: appendPingFrame(nil)})
+	if len(s.probe) == 0 {
+		s.probe = append(s.probe, outFrame{payload: appendPingFrame(nil)})
 	}
-	s.data = append(retransmit, s.data...)
 	return nil
 }
 
@@ -326,45 +289,10 @@ func (s *sender) ptoDeadline() time.Time {
 	return deadline
 }
 
-func (s *sender) enqueueAck(now time.Time) {
-	s.ackAt = time.Time{}
-	payload := s.ack.pack(now, s.ackRangeLifetime())
-	if len(payload) == 0 {
-		return
-	}
-	if prev := len(s.control) - 1; prev >= 0 && s.control[prev].isAck() {
-		s.control[prev].payload = payload
-		return
-	}
-	s.control = append(s.control, outFrame{payload: payload})
-}
-
 // ackRangeLifetime 让确认区间至少活过发送方判定丢包的时间尺度：低于 4 倍平滑 RTT
 // 的区间仍可能对应对端的在途包，过早遗忘会让它多一次无谓的重传。
 func (s *sender) ackRangeLifetime() time.Duration {
 	return max(ackRangeLifetime, 4*s.rtt.smoothed)
-}
-
-func (s *sender) rxPacket(packetNumber uint64, ackEliciting bool, now time.Time) {
-	s.idleAt = now.Add(s.conn.options.IdleTimeout)
-	if !ackEliciting {
-		return
-	}
-	immediate := s.ack.received(packetNumber, now)
-	if immediate {
-		s.enqueueAck(now)
-		return
-	}
-	if s.ackAt.IsZero() {
-		s.ackAt = now.Add(s.ackDelay())
-	}
-}
-
-func (s *sender) ackDelay() time.Duration {
-	if !s.rtt.sampled {
-		return maxAckDelay
-	}
-	return min(maxAckDelay, max(minAckDelay, s.rtt.smoothed/8))
 }
 
 // nextDeadline 下一次需要醒来的时刻：定时器，加上“现在就能发”时的 pacing 等待。
@@ -378,7 +306,7 @@ func (s *sender) nextDeadline(now time.Time) time.Time {
 			deadline = at
 		}
 	}
-	consider(s.ackAt)
+	consider(s.conn.ackDeadline())
 	consider(s.keepAliveAt)
 	if s.mtu.active {
 		consider(s.mtu.deadline)
@@ -392,6 +320,9 @@ func (s *sender) nextDeadline(now time.Time) time.Time {
 		} else {
 			consider(now)
 		}
+	}
+	if s.probeReady() {
+		consider(now)
 	}
 	return deadline
 }
@@ -420,4 +351,19 @@ func (s *sender) rememberMTU() {
 	if cache := s.conn.options.MTUCache; cache != nil {
 		cache.store(s.conn.path.Load().remote, s.mtu.size)
 	}
+}
+
+// splitHead 把队首放不下的流帧切成两半：前一半交给调用方装进这个包，
+// 后一半改写偏移后留在队首。队列长度不变，不需要在中间插入。
+func (s *sender) splitHead(queue *[]outFrame, maxPayload int) outFrame {
+	head := (*queue)[0]
+	offset := binary.BigEndian.Uint64(head.payload[7:])
+	fin := head.payload[0]&frameFlagFin != 0
+	data := head.payload[streamHeaderLen:]
+	firstLen := maxPayload - streamHeaderLen
+	first := newStreamFrame(head.stream, offset, false, data[:firstLen])
+	second := newStreamFrame(head.stream, offset+uint64(firstLen), fin, data[firstLen:])
+	head.release()
+	(*queue)[0] = second
+	return first
 }

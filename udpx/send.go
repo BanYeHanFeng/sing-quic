@@ -1,7 +1,6 @@
 package udpx
 
 import (
-	"encoding/binary"
 	"errors"
 	"slices"
 	"syscall"
@@ -11,29 +10,31 @@ import (
 	"github.com/sagernet/sing-quic/udpx/internal/udpio"
 )
 
+// stepOutcome 是一次 step 的全部产出。发送循环拿着它离开锁，写出之后再把结果交回
+// refuse：batch 只在两次 step 之间被发送循环访问，锁外读到的只有这份产出。
 type stepOutcome struct {
-	packets []udpio.Packet
-	traced  []traceSent
 	path    *connPath
+	packets []udpio.Packet
+	sent    []*sentPacket
+	traced  []traceSent
 	wait    time.Duration
 	cause   error
 }
 
-// step 一次加锁内完成：定时器、探测规划、打包、算下一次唤醒。
+// step 一次加锁内完成：定时器、打包、算下一次唤醒。
 func (c *Conn) step(now time.Time) stepOutcome {
 	c.sendMu.Lock()
 	defer c.sendMu.Unlock()
 	s := &c.send
-	var outcome stepOutcome
-	outcome.path = c.path.Load()
+	outcome := stepOutcome{path: c.path.Load()}
 	outcome.cause = s.runTimers(now)
 	if outcome.cause == nil {
 		s.batch.reset()
-		s.planProbe()
 		s.take(now)
-		if len(s.data) == 0 {
+		if !s.queued() {
 			s.cc.OnAppLimited()
 		}
+		outcome.sent = s.batch.sent
 		outcome.packets = s.packets()
 		outcome.traced = s.traceSent()
 	}
@@ -49,7 +50,7 @@ func (c *Conn) sendLoop() {
 	for {
 		outcome := c.step(time.Now())
 		if len(outcome.packets) > 0 {
-			c.write(outcome.path, outcome.packets, outcome.traced)
+			c.write(outcome)
 		}
 		if outcome.cause != nil {
 			c.close(outcome.cause, true)
@@ -69,7 +70,6 @@ func (c *Conn) sendLoop() {
 // 继续用同一条连接发送，流与通道都不用断。
 func (c *Conn) recoverPath(cause error) bool {
 	c.logDebug("path failed: ", cause)
-	c.tracer.record("udpx:path_failed", tracePathFailed{Reason: cause.Error()})
 	socket, remote, err := c.options.NewPath()
 	if err != nil {
 		c.logDebug("no new path: ", err)
@@ -82,25 +82,25 @@ func (c *Conn) recoverPath(cause error) bool {
 	return true
 }
 
-// write 发出本批包。EMSGSIZE 说明路径装不下：丢弃探测候选或下调 MTU，帧放回队列重发；
+// write 发出本批包。EMSGSIZE 说明路径装不下，交给 refuse 处理；
 // 其他错误里只有路径失效值得换一条路径重试，其余直接结束连接。
 //
 // 整批写可能只写出一部分，回队只针对失败位置之后的包；已经发出的包不再重复。
 // trace 在这里按 socket 的反馈记账：写出去的才算 packet_sent，其余记丢弃，
 // 否则 qlog 里会出现从未离开本机的包，事后排查会被带偏。
-func (c *Conn) write(path *connPath, packets []udpio.Packet, traced []traceSent) {
+func (c *Conn) write(outcome stepOutcome) {
 	if c.ctx.Err() != nil {
 		return
 	}
 	c.pathMu.Lock()
 	// 路径变了就丢掉按旧路径打好的批：这些帧已经由 resetPath 放回队列。
-	if c.path.Load() != path {
+	if c.path.Load() != outcome.path {
 		c.pathMu.Unlock()
 		return
 	}
-	written, err := path.io.WritePackets(packets)
+	written, err := outcome.path.io.WritePackets(outcome.packets)
 	c.pathMu.Unlock()
-	c.traceBatch(traced, written, err)
+	c.traceBatch(outcome.traced, written, err)
 	if err == nil {
 		return
 	}
@@ -111,43 +111,56 @@ func (c *Conn) write(path *connPath, packets []udpio.Packet, traced []traceSent)
 		c.close(err, false)
 		return
 	}
+	c.refuse(outcome.sent, written, err)
+}
+
+// refuse 处理 socket 拒收：探测包被拒说明这个候选太大，候选作废；否则整体下调 MTU。
+// 两种情况下没写出去的帧都放回重传队列。
+func (c *Conn) refuse(sent []*sentPacket, written int, cause error) {
+	if written >= len(sent) {
+		c.close(cause, false)
+		return
+	}
+	failed := sent[written:]
 	c.sendMu.Lock()
 	s := &c.send
-	if written >= len(s.batch.sent) {
-		c.sendMu.Unlock()
-		c.close(err, false)
-		return
-	}
-	failed := append([]*sentPacket(nil), s.batch.sent[written:]...)
-	if slices.ContainsFunc(failed, func(packet *sentPacket) bool { return packet.mtu }) {
-		candidate := s.mtu.candidate
+	refused, candidate := s.mtu.size, s.mtu.candidate
+	probeRefused := s.mtu.active && slices.ContainsFunc(failed, func(packet *sentPacket) bool {
+		return packet.packetNumber == s.mtu.packet
+	})
+	if probeRefused {
 		s.mtu.dropCandidate()
-		s.releaseFailed(failed)
-		c.sendMu.Unlock()
-		c.logDebug("mtu ", candidate, " too large for the path")
-		c.tracer.record("udpx:mtu_probe", traceMTUProbe{Candidate: candidate})
-		c.wake()
-		return
-	}
-	refused := s.mtu.size
-	if !s.stepDown() {
+	} else if !s.stepDown() {
 		c.sendMu.Unlock()
 		c.logDebug("mtu ", refused, " refused by the socket and no candidate is left")
-		c.close(err, false)
+		c.close(cause, false)
 		return
 	}
-	s.releaseFailed(failed)
 	next := s.mtu.size
+	for _, packet := range failed {
+		// 帧表已经空了的包由确认、丢包或换路径处理过，不再回队一次。
+		frames := packet.takeFrames()
+		if frames == nil {
+			continue
+		}
+		s.inFlight.remove(packet)
+		s.requeueFrames(frames)
+	}
 	c.sendMu.Unlock()
-	c.logDebug("mtu ", refused, " refused by the socket, mtu now ", next)
-	c.tracer.record("udpx:mtu_probe", traceMTUProbe{Candidate: refused})
-	c.tracer.record("recovery:mtu_updated", traceMTU{MTU: next})
+	if probeRefused {
+		c.logDebug("mtu ", candidate, " too large for the path")
+		c.tracer.record("udpx:mtu_probe", traceMTUProbe{Candidate: candidate})
+	} else {
+		c.logDebug("mtu ", refused, " refused by the socket, mtu now ", next)
+		c.tracer.record("udpx:mtu_probe", traceMTUProbe{Candidate: refused})
+		c.tracer.record("recovery:mtu_updated", traceMTU{MTU: next})
+	}
 	c.wake()
 }
 
 // traceFrames 在打包时取帧信息：帧缓冲在写出前后就可能被确认回收，事后读会读到别人的数据。
 func (s *sender) traceFrames(frames []outFrame) []traceFrame {
-	if s.conn.tracer == nil {
+	if !s.conn.tracer.enabled {
 		return nil
 	}
 	traced := make([]traceFrame, len(frames))
@@ -164,7 +177,7 @@ type traceSent struct {
 }
 
 func (s *sender) traceSent() []traceSent {
-	if s.conn.tracer == nil {
+	if !s.conn.tracer.enabled {
 		return nil
 	}
 	traced := make([]traceSent, len(s.batch.sent))
@@ -176,7 +189,7 @@ func (s *sender) traceSent() []traceSent {
 
 // traceBatch 记录本批的结局：written 之前的包进了 socket，之后的留在本机。
 func (c *Conn) traceBatch(traced []traceSent, written int, cause error) {
-	if c.tracer == nil {
+	if !c.tracer.enabled {
 		return
 	}
 	trigger := ""
@@ -201,37 +214,10 @@ func isMessageTooLong(err error) bool {
 	return errors.Is(err, syscall.EMSGSIZE)
 }
 
-// releaseFailed 把写失败的包里的帧放回队列，由累计确认重发。
-func (s *sender) releaseFailed(failed []*sentPacket) {
-	var retransmit []outFrame
-	for _, sent := range failed {
-		if !s.inFlight.remove(sent) {
-			// 已经由 resetPath 放回队列，再回队一次会让同一帧被两次确认回收。
-			continue
-		}
-		for index := range sent.frames {
-			frame := sent.frames[index]
-			if frame.message != nil {
-				requeueMessage(frame.message, &retransmit)
-				continue
-			}
-			if frame.kind == frameMTU {
-				frame.release()
-				continue
-			}
-			frame.kind = frameData
-			retransmit = append(retransmit, frame)
-		}
-	}
-	if len(retransmit) > 0 {
-		s.data = append(retransmit, s.data...)
-	}
-}
-
 // queueFrame 入队一个需要对端确认的帧。
 func (c *Conn) queueFrame(frame outFrame) {
 	c.sendMu.Lock()
-	c.send.queueData(frame)
+	c.send.queue(frame)
 	c.sendMu.Unlock()
 	c.wake()
 }
@@ -241,190 +227,120 @@ func (c *Conn) queueControl(payload []byte) {
 	c.queueFrame(outFrame{payload: payload})
 }
 
-// take 把尽可能多的帧打成包：是否开批由 sendable 决定，批内只再受拥塞窗口限制。
+// take 把尽可能多的帧打成包。ACK 与 MTU 探测不受窗口和 pacing 约束，其余两者都要看。
 func (s *sender) take(now time.Time) {
-	if !s.sendable(now) {
-		return
-	}
+	paced := s.cc.PacingWait(now) <= 0
 	for len(s.batch.sent) < maxSendBatch {
-		frames, ackEliciting := s.takeFrames()
+		frames := s.takeFrames(now, paced)
 		if frames == nil {
-			return
-		}
-		if !s.packPacket(now, frames, ackEliciting) {
-			return
-		}
-	}
-}
-
-// takeFrames 按固定顺序取下一包的帧：控制帧单独成包、MTU 探测独占一包、其余受窗口限制。
-func (s *sender) takeFrames() ([]outFrame, bool) {
-	if len(s.control) > 0 {
-		return takePrefix(&s.control, s.payloadSize(), nil), false
-	}
-	if len(s.data) == 0 {
-		return nil, false
-	}
-	if s.data[0].kind == frameMTU {
-		frames := s.data[:1:1]
-		s.data = s.data[1:]
-		if len(s.data) == 0 {
-			s.data = nil
-		}
-		return frames, true
-	}
-	windowOpen := s.cc.CanSend(s.inFlight.bytes)
-	if !windowOpen && s.data[0].kind != frameProbe {
-		return nil, false
-	}
-	return s.takeData(windowOpen), true
-}
-
-// takeData 按当前 payloadSize 取一包帧：流帧装不下就切开，数据报按当前大小分片。
-func (s *sender) takeData(windowOpen bool) []outFrame {
-	room := s.payloadSize()
-	var frames []outFrame
-	for len(s.data) > 0 {
-		frame := s.data[0]
-		if frame.kind == frameMTU || (!windowOpen && frame.kind == frameData) {
 			break
 		}
-		size := frame.size()
+		s.packPacket(now, frames)
+	}
+	if s.probeReady() && len(s.batch.sent) < maxSendBatch {
+		s.packProbe(now)
+	}
+}
+
+// takeFrames 按优先级取下一包的帧：到期的 ACK 单独成包，然后依次是探测重传、
+// 丢包重传、新数据。
+func (s *sender) takeFrames(now time.Time, paced bool) []outFrame {
+	if ack := s.conn.takeAck(now, s.ackRangeLifetime()); ack != nil {
+		return []outFrame{{payload: ack}}
+	}
+	if !paced || !s.pending() {
+		return nil
+	}
+	switch {
+	case len(s.probe) > 0:
+		return s.takeFrom(&s.probe)
+	case len(s.retransmit) > 0:
+		return s.takeFrom(&s.retransmit)
+	default:
+		return s.takeFrom(&s.fresh)
+	}
+}
+
+// takeFrom 按当前 payloadSize 从队首取一包帧：流帧装不下就切开，数据报按当前大小分片。
+func (s *sender) takeFrom(queue *[]outFrame) []outFrame {
+	room := s.payloadSize()
+	var frames []outFrame
+	for len(*queue) > 0 {
+		frame := (*queue)[0]
 		if frame.message != nil {
 			fragmentLen := frame.message.prepare(s.payloadSize())
-			size = frame.message.nextSize(fragmentLen)
+			size := frame.message.nextSize(fragmentLen)
 			if size > room {
 				break
 			}
-			frames = append(frames, outFrame{payload: frame.message.fragment(fragmentLen), message: frame.message})
+			frame.payload = frame.message.fragment(fragmentLen)
+			frames = append(frames, frame)
 			room -= size
 			if int(frame.message.next) < int(frame.message.total) {
+				// 剩下的分片留在队首，下一个包接着切。
 				break
 			}
 			frame.message.queued = false
-		} else if size > room {
+		} else if len(frame.payload) > room {
 			if len(frames) > 0 {
 				break
 			}
 			if frame.stream == nil {
-				s.data = s.data[1:]
-				s.conn.logDebug("dropped a frame of ", size, " bytes that does not fit in ", room)
+				// 控制帧按定义装得下；真出现装不下的只能丢弃，免得它卡死整个发送队列。
+				*queue = (*queue)[1:]
+				s.conn.logDebug("dropped a frame of ", len(frame.payload), " bytes that does not fit in ", room)
 				continue
 			}
-			s.splitHead(room)
-			frame = s.data[0]
-			frames = append(frames, frame)
-			room -= frame.size()
+			frames = append(frames, s.splitHead(queue, room))
+			break
 		} else {
 			frames = append(frames, frame)
-			room -= size
+			room -= len(frame.payload)
 		}
-		s.data = s.data[1:]
+		(*queue)[0] = outFrame{}
+		*queue = (*queue)[1:]
 	}
-	if len(s.data) == 0 {
-		s.data = nil
+	if len(*queue) == 0 {
+		*queue = nil
 	}
 	return frames
 }
 
-// takePrefix 从队首取帧组成一个包；遇到 MTU 探测、不允许取的帧或装不下时停下。
-func takePrefix(queue *[]outFrame, maxPayload int, allow func(outFrame) bool) []outFrame {
-	frames := *queue
-	count := 0
-	size := 0
-	for count < len(frames) {
-		frame := frames[count]
-		if frame.kind == frameMTU {
-			break
-		}
-		if allow != nil && !allow(frame) {
-			break
-		}
-		if size+frame.size() > maxPayload {
-			break
-		}
-		size += frame.size()
-		count++
-	}
-	if count == 0 {
-		return nil
-	}
-	taken := frames[:count:count]
-	*queue = frames[count:]
-	if len(*queue) == 0 {
-		*queue = nil
-	}
-	return taken
+// probeReady 说明可以发一个 MTU 探测包：没有在途的探测，还有更大的候选。
+func (s *sender) probeReady() bool {
+	_, loaded := s.mtu.next(s.mtu.size)
+	return !s.mtu.active && loaded
 }
 
-// splitHead 把队首放不下的流帧就地切成两帧。
-func (s *sender) splitHead(maxPayload int) {
-	head := s.data[0]
-	if len(head.payload) <= streamHeaderLen {
-		return
-	}
-	data := head.payload[streamHeaderLen:]
-	firstLen := maxPayload - streamHeaderLen
-	if firstLen <= 0 || firstLen >= len(data) {
-		return
-	}
-	offset := binary.BigEndian.Uint64(head.payload[7:])
-	fin := head.payload[0]&frameFlagFin != 0
-	first := newStreamFrame(head.stream, offset, false, data[:firstLen])
-	second := newStreamFrame(head.stream, offset+uint64(firstLen), fin, data[firstLen:])
-	head.release()
-	s.data[0] = first
-	s.data = append(s.data, outFrame{})
-	copy(s.data[2:], s.data[1:])
-	s.data[1] = second
-}
-
-// planProbe 规划一次 MTU 探测：探测帧追加到队尾，独占一个包。
-func (s *sender) planProbe() {
-	if s.mtuQueued || s.mtu.active {
-		return
-	}
-	candidate, loaded := s.mtu.next(s.mtu.size)
-	if !loaded {
-		return
-	}
+// packProbe 生成并发出一个独占一包的 MTU 探测：PING 加填充到候选尺寸。
+func (s *sender) packProbe(now time.Time) {
+	candidate, _ := s.mtu.next(s.mtu.size)
 	payloadLen := candidate - headerLen - tagLen
-	bodyLen := payloadLen - len(appendPingFrame(nil)) - frameHeaderLen
-	if bodyLen < 0 {
-		return
-	}
-	probe := appendPaddingFrame(appendPingFrame(nil), bodyLen)
-	if len(probe) != payloadLen {
-		return
-	}
-	s.probeSize = candidate
-	s.mtuQueued = true
-	s.data = append(s.data, outFrame{kind: frameMTU, payload: probe})
+	probe := appendPaddingFrame(appendPingFrame(nil), payloadLen-frameHeaderLen-len(appendPingFrame(nil)))
+	packetNumber := s.packPacket(now, []outFrame{{payload: probe}})
+	s.mtu.start(candidate, packetNumber, now)
 }
 
-func (s *sender) packPacket(now time.Time, frames []outFrame, ackEliciting bool) bool {
+func (s *sender) packPacket(now time.Time, frames []outFrame) uint64 {
 	payloadLen := 0
-	for _, frame := range frames {
-		payloadLen += len(frame.payload)
+	ackEliciting := false
+	for index := range frames {
+		payloadLen += len(frames[index].payload)
+		ackEliciting = ackEliciting || frameTraitsOf[frames[index].payload[0]&frameTypeMask].ackEliciting
 	}
 	length := headerLen + payloadLen + tagLen
-	start := len(s.batch.buffer)
-	if start+length > batchRoom {
-		return false
-	}
 	packetNumber := s.sendPacket
-	h := header{ConnectionID: s.conn.peerID, Type: packetTypeData, PacketNumber: packetNumber}
-	packet := s.batch.buffer[start : start+length]
-	h.appendTo(packet[:0])
+	s.sendPacket++
+	start := len(s.batch.buffer)
+	s.batch.buffer = slices.Grow(s.batch.buffer, length)[:start+length]
+	packet := s.batch.buffer[start:]
+	header{ConnectionID: s.conn.peerID, Type: packetTypeData, PacketNumber: packetNumber}.appendTo(packet[:0])
 	offset := headerLen
-	mtu := false
-	for _, frame := range frames {
-		copy(packet[offset:], frame.payload)
-		offset += len(frame.payload)
-		mtu = mtu || frame.kind == frameMTU
+	for index := range frames {
+		copy(packet[offset:], frames[index].payload)
+		offset += len(frames[index].payload)
 	}
 	s.conn.sendCipher.seal(packet, headerLen, packetNumber)
-	s.batch.buffer = s.batch.buffer[:start+length]
 	sent := &sentPacket{
 		sentAt:       now,
 		frames:       frames,
@@ -432,26 +348,21 @@ func (s *sender) packPacket(now time.Time, frames []outFrame, ackEliciting bool)
 		data:         packet,
 		size:         length,
 		packetNumber: packetNumber,
-		ackEliciting: ackEliciting,
-		mtu:          mtu,
-	}
-	if mtu {
-		s.mtuQueued = false
-		s.mtu.start(s.probeSize, packetNumber, now)
-		s.probeSize = 0
-	}
-	s.sendPacket++
-	if ackEliciting {
-		s.lastSentAt = now
-		priorInFlight := s.inFlight.bytes
-		s.inFlight.append(sent)
-		sent.sendState = s.cc.OnPacketSent(now, priorInFlight, congestion.PacketNumber(packetNumber), congestion.ByteCount(length))
 	}
 	s.batch.sent = append(s.batch.sent, sent)
-	return true
+	if !ackEliciting {
+		// 不需要对端确认的包不进在途表，帧用完即还。
+		releaseFrames(sent.takeFrames())
+		return packetNumber
+	}
+	s.lastSentAt = now
+	priorInFlight := s.inFlight.bytes
+	s.inFlight.append(sent)
+	sent.sendState = s.cc.OnPacketSent(now, priorInFlight, congestion.PacketNumber(packetNumber), congestion.ByteCount(length))
+	return packetNumber
 }
 
-// packets 把本批已发出的包交给发送循环。
+// packets 把本批已打好的包交给发送循环。
 func (s *sender) packets() []udpio.Packet {
 	s.batch.packets = s.batch.packets[:0]
 	remote := s.conn.path.Load().remote

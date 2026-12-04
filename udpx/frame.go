@@ -6,9 +6,9 @@ import (
 	"errors"
 	"net"
 
-	"golang.org/x/crypto/chacha20poly1305"
-
 	E "github.com/sagernet/sing/common/exceptions"
+
+	"golang.org/x/crypto/chacha20poly1305"
 )
 
 const (
@@ -101,21 +101,17 @@ func (c *packetCipher) seal(packet []byte, payloadStart int, packetNumber uint64
 	c.aead.Seal(clearHeader, nonce, packet[payloadStart:len(packet)-tagLen], clearHeader)
 }
 
-func (c *packetCipher) open(packet []byte) (header, []byte, error) {
-	h, err := parseHeader(packet)
-	if err != nil {
-		return header{}, nil, err
-	}
+func (c *packetCipher) open(packet []byte, h header) ([]byte, error) {
 	if len(packet) < headerLen+tagLen {
-		return header{}, nil, errShortPacket
+		return nil, errShortPacket
 	}
 	sealed := packet[headerLen:]
 	nonce := appendNonce(c.nonce[:0], h.PacketNumber)
 	payload, err := c.aead.Open(sealed[:0], nonce, sealed, packet[:headerLen])
 	if err != nil {
-		return header{}, nil, errAuthentication
+		return nil, errAuthentication
 	}
-	return h, payload, nil
+	return payload, nil
 }
 
 func appendNonce(dst []byte, packetNumber uint64) []byte {
@@ -159,13 +155,21 @@ const (
 	datagramHeaderLen = frameHeaderLen + 2 + 1 + 1
 )
 
-func retransmittable(frameType uint8) bool {
-	switch frameType {
-	case frameTypeStream, frameTypeMaxData, frameTypeMaxStreamData, frameTypeResetStream, frameTypeMaxStreams:
-		return true
-	default:
-		return false
-	}
+// frameTraits 是一帧在传输里的待遇：要不要对端确认，丢了要不要重传。
+// 未知帧类型两项都是假。
+type frameTraits struct {
+	ackEliciting    bool
+	retransmittable bool
+}
+
+var frameTraitsOf = [frameTypeMask + 1]frameTraits{
+	frameTypePing:          {ackEliciting: true},
+	frameTypeStream:        {ackEliciting: true, retransmittable: true},
+	frameTypeMaxData:       {ackEliciting: true, retransmittable: true},
+	frameTypeMaxStreamData: {ackEliciting: true, retransmittable: true},
+	frameTypeResetStream:   {ackEliciting: true, retransmittable: true},
+	frameTypeDatagram:      {ackEliciting: true},
+	frameTypeMaxStreams:    {ackEliciting: true, retransmittable: true},
 }
 
 func appendPingFrame(dst []byte) []byte {

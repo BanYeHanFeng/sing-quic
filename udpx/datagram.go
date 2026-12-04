@@ -172,26 +172,8 @@ func (c *Conn) SendDatagram(data []byte) error {
 	c.sendMu.Lock()
 	message := &datagramMessage{id: c.send.datagramMessage, data: bytes.Clone(data), queued: true}
 	c.send.datagramMessage++
-	c.send.queueData(outFrame{message: message})
+	c.send.queue(outFrame{message: message})
 	c.sendMu.Unlock()
-	c.tracer.record("udpx:datagram_sent", traceDatagram{Message: message.id, Fragments: 0, Length: len(data)})
 	c.wake()
-	return nil
-}
-
-func (c *Conn) handleDatagram(body []byte) error {
-	if len(body) < 4 {
-		return errShortFrame
-	}
-	data := parseDatagram(body)
-	message, complete, err := c.defragger.feed(data, time.Now())
-	if err != nil {
-		return err
-	}
-	if !complete {
-		return nil
-	}
-	c.tracer.record("udpx:datagram_received", traceDatagram{Message: data.message, Fragments: int(data.total), Length: len(message)})
-	c.handler.OnDatagram(c, message)
 	return nil
 }

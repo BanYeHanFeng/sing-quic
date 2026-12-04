@@ -1,8 +1,6 @@
 package udpx
 
 import (
-	"encoding/binary"
-
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
@@ -74,41 +72,22 @@ func (w *receiveWindow) next() (uint64, bool) {
 	return limit, true
 }
 
-// advanceWindow 在连接级接收窗口移动时入队 MAX_DATA；调用方持有 sendMu。
-func (s *sender) advanceWindow() {
-	if limit, moved := s.recv.next(); moved {
-		s.queueData(outFrame{payload: appendMaxDataFrame(nil, limit)})
-	}
-}
-
-func (c *Conn) handleMaxData(body []byte) error {
-	if len(body) < 8 {
-		return errShortFrame
-	}
-	limit := binary.BigEndian.Uint64(body)
-	c.sendMu.Lock()
-	moved := c.send.sendLimit < limit
-	if moved {
-		c.send.sendLimit = limit
-	}
-	c.sendMu.Unlock()
-	if moved {
-		c.notifyStreams()
-	}
-	return nil
-}
-
 // dataReceived 收到流数据：记入连接级接收额度，窗口移动时入队 MAX_DATA。
 func (c *Conn) dataReceived(n int) error {
 	if n == 0 {
 		return nil
 	}
-	c.sendMu.Lock()
-	defer c.sendMu.Unlock()
-	if !c.send.recv.add(n) {
-		return E.New("connection received ", c.send.recv.received, " bytes beyond its window ", c.send.recv.limit)
+	c.rxMu.Lock()
+	if !c.rx.window.add(n) {
+		received, limit := c.rx.window.received, c.rx.window.limit
+		c.rxMu.Unlock()
+		return E.New("connection received ", received, " bytes beyond its window ", limit)
 	}
-	c.send.advanceWindow()
+	limit, moved := c.rx.window.next()
+	c.rxMu.Unlock()
+	if moved {
+		c.queueControl(appendMaxDataFrame(nil, limit))
+	}
 	return nil
 }
 
@@ -117,10 +96,13 @@ func (c *Conn) dataRead(n int) {
 	if n == 0 {
 		return
 	}
-	c.sendMu.Lock()
-	defer c.sendMu.Unlock()
-	c.send.recv.onRead(n)
-	c.send.advanceWindow()
+	c.rxMu.Lock()
+	c.rx.window.onRead(n)
+	limit, moved := c.rx.window.next()
+	c.rxMu.Unlock()
+	if moved {
+		c.queueControl(appendMaxDataFrame(nil, limit))
+	}
 }
 
 // dataDropped 丢弃已关闭的流上的数据，额度立即归还。
@@ -128,9 +110,12 @@ func (c *Conn) dataDropped(n int) {
 	if n == 0 {
 		return
 	}
-	c.sendMu.Lock()
-	defer c.sendMu.Unlock()
-	c.send.recv.add(n)
-	c.send.recv.onRead(n)
-	c.send.advanceWindow()
+	c.rxMu.Lock()
+	c.rx.window.add(n)
+	c.rx.window.onRead(n)
+	limit, moved := c.rx.window.next()
+	c.rxMu.Unlock()
+	if moved {
+		c.queueControl(appendMaxDataFrame(nil, limit))
+	}
 }

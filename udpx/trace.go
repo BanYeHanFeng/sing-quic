@@ -45,11 +45,12 @@ type traceEvent struct {
 }
 
 // tracer 把一条连接上的事件写成 qlog JSON-SEQ，文件名按连接标识生成。
-// 未开启 trace 时 tracer 为 nil，record 与 close 在 nil 上安全。
+// tracer 永不为 nil：没开 trace 或者文件建不出来时 enabled 为假，record 与 close 直接返回。
 type tracer struct {
-	start time.Time
-	path  string
-	quota *traceQuota
+	enabled bool
+	start   time.Time
+	path    string
+	quota   *traceQuota
 
 	mu      sync.Mutex
 	events  chan traceEvent
@@ -59,13 +60,14 @@ type tracer struct {
 }
 
 func newTracer(dir string, vantage string, groupID connectionID, capacity int, log logger.Logger) *tracer {
+	t := &tracer{}
 	if dir == "" {
-		return nil
+		return t
 	}
 	err := os.MkdirAll(dir, 0o755)
 	if err != nil {
 		log.Debug("udpx: create trace directory: ", err)
-		return nil
+		return t
 	}
 	quota := traceQuotaFor(dir, capacity)
 	now := time.Now()
@@ -73,21 +75,20 @@ func newTracer(dir string, vantage string, groupID connectionID, capacity int, l
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		log.Debug("udpx: create trace file: ", err)
-		return nil
+		return t
 	}
-	t := &tracer{
-		start:  now,
-		path:   path,
-		quota:  quota,
-		events: make(chan traceEvent, traceQueueSize),
-		done:   make(chan struct{}),
-	}
+	t.enabled = true
+	t.start = now
+	t.path = path
+	t.quota = quota
+	t.events = make(chan traceEvent, traceQueueSize)
+	t.done = make(chan struct{})
 	go t.run(file, vantage, groupID)
 	return t
 }
 
 func (t *tracer) record(name string, data any) {
-	if t == nil {
+	if !t.enabled {
 		return
 	}
 	event := traceEvent{at: time.Since(t.start), name: name, data: data}
@@ -103,7 +104,7 @@ func (t *tracer) record(name string, data any) {
 }
 
 func (t *tracer) close() {
-	if t == nil {
+	if !t.enabled {
 		return
 	}
 	t.mu.Lock()
@@ -469,37 +470,14 @@ type traceMTUProbe struct {
 	Confirmed bool `json:"confirmed"`
 }
 
-type traceStream struct {
-	StreamID  uint32 `json:"stream_id"`
-	Initiator string `json:"initiator,omitempty"`
-	FinalSize uint64 `json:"final_size,omitempty"`
-}
-
-type traceDatagram struct {
-	Message   uint16 `json:"message"`
-	Fragments int    `json:"fragments"`
-	Length    int    `json:"length"`
-}
-
 type traceDatagramDrop struct {
 	Message uint16 `json:"message"`
 	Reason  string `json:"reason"`
 }
 
-type tracePathFailed struct {
-	Reason string `json:"reason"`
-}
-
 type tracePathChanged struct {
 	Remote string `json:"remote"`
 	Reason string `json:"reason"`
-}
-
-type traceHello struct {
-	Attempt int     `json:"attempt"`
-	Length  int     `json:"length,omitempty"`
-	Elapsed float64 `json:"elapsed,omitempty"`
-	Reason  string  `json:"reason,omitempty"`
 }
 
 type traceClosed struct {
