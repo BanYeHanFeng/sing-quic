@@ -27,6 +27,9 @@ func (c *Conn) step(now time.Time) stepOutcome {
 	defer c.sendMu.Unlock()
 	s := &c.send
 	outcome := stepOutcome{path: c.path.Load()}
+	if acknowledgement, loaded := c.takePeerAck(); loaded {
+		s.handleAck(acknowledgement, now)
+	}
 	outcome.cause = s.runTimers(now)
 	if outcome.cause == nil {
 		s.batch.reset()
@@ -326,7 +329,7 @@ func (s *sender) packPacket(now time.Time, frames []outFrame) uint64 {
 	ackEliciting := false
 	for index := range frames {
 		payloadLen += len(frames[index].payload)
-		ackEliciting = ackEliciting || frameTraitsOf[frames[index].payload[0]&frameTypeMask].ackEliciting
+		ackEliciting = ackEliciting || frameSpecs[frames[index].payload[0]&frameTypeMask].ackEliciting
 	}
 	length := headerLen + payloadLen + tagLen
 	packetNumber := s.sendPacket

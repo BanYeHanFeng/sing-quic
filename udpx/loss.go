@@ -221,7 +221,7 @@ func (s *sender) handleAck(acknowledgement ack, now time.Time) {
 			Trigger: entry.trigger,
 		})
 		for _, frame := range packet.takeFrames() {
-			if frameTraitsOf[frame.payload[0]&frameTypeMask].retransmittable {
+			if frameSpecs[frame.payload[0]&frameTypeMask].retransmittable {
 				s.retransmit = append(s.retransmit, frame)
 			} else {
 				frame.release()

@@ -72,9 +72,8 @@ type sender struct {
 	inFlight inFlight
 	batch    batch
 
-	// 名字取自对端的发送额度
-	sendLimit uint64
-	sendUsed  uint64
+	// 连接级已用额度；对端给的额度在 Conn.sendLimit 里
+	sendUsed uint64
 
 	rtt rttEstimator
 	cc  congestion.Controller
@@ -97,7 +96,6 @@ func (s *sender) init(conn *Conn, mtu int) {
 	s.conn = conn
 	s.mtu.init(mtu, conn.options.MTU, conn.RemoteAddr(), s.loadMTU(conn.RemoteAddr()))
 	s.batch = newBatch()
-	s.sendLimit = initialConnectionWindow
 	s.cc = newCongestionController()
 	s.cc.SetMinRTTProvider(&s.rtt)
 }
@@ -141,7 +139,7 @@ func (s *sender) requeueFrames(frames []outFrame) {
 		switch {
 		case frame.message != nil:
 			requeueMessage(frame.message, &s.retransmit)
-		case frameTraitsOf[frame.payload[0]&frameTypeMask].retransmittable:
+		case frameSpecs[frame.payload[0]&frameTypeMask].retransmittable:
 			s.retransmit = append(s.retransmit, frame)
 		default:
 			frame.release()
@@ -252,7 +250,7 @@ func (s *sender) probeOldest(now time.Time) error {
 	})
 	s.inFlight.remove(oldest)
 	for _, frame := range oldest.takeFrames() {
-		if frameTraitsOf[frame.payload[0]&frameTypeMask].retransmittable {
+		if frameSpecs[frame.payload[0]&frameTypeMask].retransmittable {
 			s.probe = append(s.probe, frame)
 		} else {
 			frame.release()

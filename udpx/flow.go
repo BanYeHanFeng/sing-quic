@@ -1,6 +1,8 @@
 package udpx
 
 import (
+	"sync/atomic"
+
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
@@ -70,6 +72,20 @@ func (w *receiveWindow) next() (uint64, bool) {
 	}
 	w.limit = limit
 	return limit, true
+}
+
+// raiseLimit 把对端给的额度抬高到 limit，返回额度是否变大。
+// 额度只涨不落，收包循环不需要为此抢发送锁。
+func raiseLimit(limit *atomic.Uint64, value uint64) bool {
+	for {
+		current := limit.Load()
+		if value <= current {
+			return false
+		}
+		if limit.CompareAndSwap(current, value) {
+			return true
+		}
+	}
 }
 
 // dataReceived 收到流数据：记入连接级接收额度，窗口移动时入队 MAX_DATA。
