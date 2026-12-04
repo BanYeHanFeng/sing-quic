@@ -163,6 +163,10 @@ func TestTraceWritesQLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	readAll(t, accepted, len(payload))
+	if _, err = accepted.Write([]byte("reply")); err != nil {
+		t.Fatal(err)
+	}
+	readAll(t, stream, len("reply"))
 	err = client.SendDatagram([]byte("query"))
 	if err != nil {
 		t.Fatal(err)

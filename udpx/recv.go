@@ -40,10 +40,8 @@ func (c *Conn) handlePacket(packet []byte, source net.Addr) error {
 		})
 		return err
 	}
-	rebound := !sameHost(c.RemoteAddr(), source)
-	c.peerAddr.Store(&source)
-	if rebound {
-		c.rebound()
+	if !sameAddr(c.path.Load().remote, source) {
+		_ = c.setPath(nil, source)
 	}
 	err = c.handlePayload(packetHeader.PacketNumber, payload, len(packet), time.Now())
 	if err != nil {
