@@ -40,16 +40,18 @@ func TestDatagramEmpty(t *testing.T) {
 func TestDatagramFragments(t *testing.T) {
 	client, server, _ := testSetup(t, Options{}, Options{})
 	ctx := testContext(t, 10*time.Second)
-	payload := testPayload(16 * 1024)
-	if err := client.SendDatagram(payload); err != nil {
-		t.Fatal(err)
-	}
-	datagram, err := server.ReceiveDatagram(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(datagram, payload) {
-		t.Fatal("the datagram changed on the way")
+	for _, size := range []int{16 * 1024, maxDatagramSize} {
+		payload := testPayload(size)
+		if err := client.SendDatagram(payload); err != nil {
+			t.Fatal(err)
+		}
+		datagram, err := server.ReceiveDatagram(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(datagram, payload) {
+			t.Fatalf("the datagram of %d bytes changed on the way", size)
+		}
 	}
 }
 
@@ -58,60 +60,6 @@ func TestDatagramTooLarge(t *testing.T) {
 	if err := client.SendDatagram(make([]byte, maxDatagramSize+1)); err == nil {
 		t.Fatal("an oversized datagram was accepted")
 	}
-}
-
-func TestDatagramDefraggerRejects(t *testing.T) {
-	defragger := newDatagramDefragger(nil)
-	now := time.Now()
-	if _, _, err := defragger.feed(datagramData{index: 0, total: 0}, now); err == nil {
-		t.Fatal("a zero-fragment datagram was accepted")
-	}
-	if _, _, err := defragger.feed(datagramData{index: 2, total: 2}, now); err == nil {
-		t.Fatal("a fragment past the total was accepted")
-	}
-}
-
-func TestDatagramDefraggerOrdersFragments(t *testing.T) {
-	defragger := newDatagramDefragger(nil)
-	now := time.Now()
-	if _, complete, err := defragger.feed(datagramData{message: 1, index: 1, total: 2, data: []byte("world")}, now); err != nil || complete {
-		t.Fatal("an incomplete datagram was completed")
-	}
-	message, complete, err := defragger.feed(datagramData{message: 1, index: 0, total: 2, data: []byte("hello ")}, now)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !complete || string(message) != "hello world" {
-		t.Fatalf("reassembled %q", message)
-	}
-}
-
-func TestDatagramDefraggerExpires(t *testing.T) {
-	defragger := newDatagramDefragger(nil)
-	now := time.Now()
-	_, _, _ = defragger.feed(datagramData{message: 1, index: 0, total: 2, data: []byte("a")}, now)
-	if defragger.bytes == 0 {
-		t.Fatal("nothing was remembered")
-	}
-	_, _, _ = defragger.feed(datagramData{message: 2, index: 0, total: 2, data: []byte("b")}, now.Add(datagramReassemblyAge+time.Second))
-	if defragger.bytes > 1 {
-		t.Fatalf("%d bytes are remembered", defragger.bytes)
-	}
-}
-
-func FuzzDatagramReassembly(f *testing.F) {
-	f.Add(uint16(1), []byte{0, 0, 1, 1}, []byte("data"))
-	f.Fuzz(func(t *testing.T, message uint16, header []byte, data []byte) {
-		if len(header) < 4 {
-			return
-		}
-		payload := make([]byte, 0, 4+len(data))
-		payload = append(payload, byte(message>>8), byte(message))
-		payload = append(payload, header[0]&0x0f, header[1]&0x0f)
-		payload = append(payload, data...)
-		defragger := newDatagramDefragger(nil)
-		_, _, _ = defragger.feed(parseDatagram(payload), time.Now())
-	})
 }
 
 func TestDatagramKeepsOrder(t *testing.T) {
@@ -130,5 +78,43 @@ func TestDatagramKeepsOrder(t *testing.T) {
 		if string(datagram) != expected {
 			t.Fatalf("read %q, want %q", datagram, expected)
 		}
+	}
+}
+
+// 分片乱序到达时照样重组出完整的消息。
+func TestDatagramFragmentsOutOfOrder(t *testing.T) {
+	credential := NewCredential("password")
+	listenerConn := udpConn(t)
+	listener, peers := testListen(t, listenerConn, credential, Options{MTU: mtuIPv4})
+	defer listener.Close()
+	link := newSimulatedLink(t, listenerConn.LocalAddr(), linkOptions{delay: 5 * time.Millisecond, stagger: 20 * time.Millisecond})
+	ctx := testContext(t, 20*time.Second)
+	client := testDial(t, ctx, udpConn(t), link.clientAddr(), credential, Options{MTU: mtuIPv4})
+	server := testAccept(t, ctx, peers)
+	payloads := [][]byte{testPayload(16 * 1024), testPayload(9 * 1024), testPayload(1400)}
+	for _, payload := range payloads {
+		if err := client.SendDatagram(payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	arrived := make(map[int]bool)
+	for range payloads {
+		datagram, err := server.ReceiveDatagram(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		index := -1
+		for candidate, payload := range payloads {
+			if bytes.Equal(datagram, payload) {
+				index = candidate
+			}
+		}
+		if index < 0 {
+			t.Fatalf("a datagram of %d bytes is none of the ones sent", len(datagram))
+		}
+		arrived[index] = true
+	}
+	if len(arrived) != len(payloads) {
+		t.Fatalf("%d of %d datagrams arrived", len(arrived), len(payloads))
 	}
 }

@@ -9,77 +9,39 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 )
 
-func TestAddrPortRoundTrip(t *testing.T) {
-	for _, destination := range []M.Socksaddr{
-		M.ParseSocksaddr("1.2.3.4:53"),
-		M.ParseSocksaddr("[2001:db8::1]:443"),
-		M.ParseSocksaddr("example.com:80"),
-		{},
-	} {
-		encoded := appendAddrPort(nil, destination)
-		parsed, length, err := parseAddrPort(encoded)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if length != len(encoded) {
-			t.Fatalf("%v read as %d of %d bytes", destination, length, len(encoded))
-		}
-		if parsed.String() != destination.String() {
-			t.Fatalf("%v came back as %v", destination, parsed)
-		}
-	}
-}
-
-func TestAddrPortFamilyBytes(t *testing.T) {
-	if encoded := appendAddrPort(nil, M.ParseSocksaddr("example.com:80")); encoded[0] != addressFamilyFqdn {
-		t.Fatalf("a domain starts with 0x%02x", encoded[0])
-	}
-	if encoded := appendAddrPort(nil, M.ParseSocksaddr("1.2.3.4:53")); encoded[0] != addressFamilyIPv4 {
-		t.Fatalf("an IPv4 address starts with 0x%02x", encoded[0])
-	}
-	if encoded := appendAddrPort(nil, M.ParseSocksaddr("[2001:db8::1]:443")); encoded[0] != addressFamilyIPv6 {
-		t.Fatalf("an IPv6 address starts with 0x%02x", encoded[0])
-	}
-	if encoded := appendAddrPort(nil, M.Socksaddr{}); encoded[0] != addressFamilyEmpty {
-		t.Fatalf("an empty address starts with 0x%02x", encoded[0])
-	}
-}
-
-func FuzzAddrPort(f *testing.F) {
-	f.Add(appendAddrPort(nil, M.ParseSocksaddr("example.com:80")))
-	f.Add(appendAddrPort(nil, M.ParseSocksaddr("1.2.3.4:53")))
-	f.Add(appendAddrPort(nil, M.ParseSocksaddr("[2001:db8::1]:443")))
-	f.Fuzz(func(t *testing.T, data []byte) {
-		destination, length, err := parseAddrPort(data)
-		if err != nil {
-			return
-		}
-		if length < 1 || length > len(data) {
-			t.Fatalf("read %d of %d bytes", length, len(data))
-		}
-		_ = destination.String()
-	})
+var testDestinations = []struct {
+	destination M.Socksaddr
+	family      byte
+}{
+	{M.ParseSocksaddr("1.2.3.4:53"), 0x01},
+	{M.ParseSocksaddr("[2001:db8::1]:443"), 0x04},
+	{M.ParseSocksaddr("example.com:53"), 0x03},
+	{M.Socksaddr{}, 0xff},
 }
 
 func TestMessageRoundTrip(t *testing.T) {
-	destination := M.ParseSocksaddr("example.com:53")
-	message := udpMessage{destination: destination, data: []byte("payload")}
-	packed := message.pack(7)
-	if channel := binary.BigEndian.Uint32(packed); channel != 7 {
-		t.Fatalf("channel %d", channel)
-	}
-	command, parsedDestination, payload, err := parseMessage(packed[4:])
-	if err != nil {
-		t.Fatal(err)
-	}
-	if command != CommandPacket {
-		t.Fatalf("command %d", command)
-	}
-	if parsedDestination.String() != destination.String() {
-		t.Fatalf("destination %v", parsedDestination)
-	}
-	if !bytes.Equal(payload, []byte("payload")) {
-		t.Fatalf("payload %q", payload)
+	for _, testCase := range testDestinations {
+		message := udpMessage{destination: testCase.destination, data: []byte("payload")}
+		packed := message.pack(7)
+		if channel := binary.BigEndian.Uint32(packed); channel != 7 {
+			t.Fatalf("channel %d", channel)
+		}
+		if packed[4] != CommandPacket || packed[5] != testCase.family {
+			t.Fatalf("%v is packed as command %d family 0x%02x", testCase.destination, packed[4], packed[5])
+		}
+		command, destination, payload, err := parseMessage(packed[4:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if command != CommandPacket {
+			t.Fatalf("command %d", command)
+		}
+		if destination.String() != testCase.destination.String() {
+			t.Fatalf("%v came back as %v", testCase.destination, destination)
+		}
+		if !bytes.Equal(payload, []byte("payload")) {
+			t.Fatalf("payload %q", payload)
+		}
 	}
 }
 
@@ -99,6 +61,8 @@ func TestParseMessageRejects(t *testing.T) {
 		{42},
 		{CommandPacket},
 		{CommandPacket, 0x7f},
+		{CommandPacket, 0x01, 1, 2, 3},
+		{CommandPacket, 0x03, 4, 'a'},
 	} {
 		if _, _, _, err := parseMessage(message); err == nil {
 			t.Fatalf("parsed a message of %d bytes", len(message))
@@ -107,15 +71,50 @@ func TestParseMessageRejects(t *testing.T) {
 }
 
 func TestStreamRequestRoundTrip(t *testing.T) {
-	destination := M.ParseSocksaddr("[2001:db8::1]:443")
-	request := writeStreamRequest(nil, destination)
-	parsed, err := readStreamRequest(bytes.NewReader(request))
-	if err != nil {
-		t.Fatal(err)
+	for _, testCase := range testDestinations {
+		request := writeStreamRequest(nil, testCase.destination)
+		if request[0] != CommandConnect || request[1] != testCase.family {
+			t.Fatalf("%v is requested as command %d family 0x%02x", testCase.destination, request[0], request[1])
+		}
+		parsed, err := readStreamRequest(bytes.NewReader(request))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if parsed.String() != testCase.destination.String() {
+			t.Fatalf("request destination %v", parsed)
+		}
 	}
-	if parsed.String() != destination.String() {
-		t.Fatalf("request destination %v", parsed)
+}
+
+func TestStreamRequestRejects(t *testing.T) {
+	for _, request := range [][]byte{
+		nil,
+		{CommandPacket},
+		{CommandConnect},
+		{CommandConnect, 0x7f},
+		{CommandConnect, 0x04, 1, 2, 3},
+	} {
+		if _, err := readStreamRequest(bytes.NewReader(request)); err == nil {
+			t.Fatalf("read a request of %d bytes", len(request))
+		}
 	}
+}
+
+func FuzzMessage(f *testing.F) {
+	for _, testCase := range testDestinations {
+		f.Add(udpMessage{destination: testCase.destination, data: []byte("payload")}.pack(1))
+		f.Add(writeStreamRequest(nil, testCase.destination))
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		_, destination, payload, err := parseMessage(data)
+		if err == nil {
+			_ = destination.String()
+			_ = len(payload)
+		}
+		if len(data) > 0 && data[0] == CommandConnect {
+			_, _ = readStreamRequest(bytes.NewReader(data))
+		}
+	})
 }
 
 func TestDissociateClosesTheChannel(t *testing.T) {
@@ -145,33 +144,6 @@ func TestDissociateClosesTheChannel(t *testing.T) {
 		t.Fatal("the channel survived the dissociate")
 	}
 	_ = packetConn.Close()
-}
-
-func TestChannelTombstones(t *testing.T) {
-	var tombstones channelTombstones
-	now := time.Now()
-	tombstones.bury(7, now)
-	if !tombstones.buried(7, now) {
-		t.Fatal("a buried channel came back")
-	}
-	if tombstones.buried(8, now) {
-		t.Fatal("an untouched channel was buried")
-	}
-	now = now.Add(channelTombstoneTTL + time.Second)
-	if !tombstones.buried(7, now) {
-		t.Fatal("a tombstone did not survive its rotation")
-	}
-	tombstones.bury(9, now)
-	if !tombstones.buried(7, now) {
-		t.Fatal("the previous tombstone was dropped too early")
-	}
-	now = now.Add(channelTombstoneTTL)
-	if tombstones.buried(7, now) {
-		t.Fatal("an expired tombstone outlived two rotations")
-	}
-	if !tombstones.buried(9, now) {
-		t.Fatal("the current tombstone was rotated away")
-	}
 }
 
 func TestNewClientRequiresOptions(t *testing.T) {

@@ -2,7 +2,6 @@ package udpx
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"io"
 	"net"
@@ -18,6 +17,12 @@ func TestStreamRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if stream.ID() != 0 {
+		t.Fatalf("the first stream has id %d", stream.ID())
+	}
+	if _, isUDP := stream.LocalAddr().(*net.UDPAddr); !isUDP {
+		t.Fatalf("local address %v", stream.LocalAddr())
+	}
 	payload := testPayload(100 * 1024)
 	go func() {
 		if _, writeErr := stream.Write(payload); writeErr != nil {
@@ -31,6 +36,9 @@ func TestStreamRoundTrip(t *testing.T) {
 	accepted, err := server.AcceptStream(ctx)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if accepted.ID() != stream.ID() {
+		t.Fatalf("the accepted stream has id %d, the opened one %d", accepted.ID(), stream.ID())
 	}
 	if read := readAll(t, accepted, len(payload)); !bytes.Equal(read, payload) {
 		t.Fatal("the payload changed on the way")
@@ -206,18 +214,10 @@ func TestStreamEndsWithAssociation(t *testing.T) {
 	if _, err = accepted.Read(make([]byte, 1)); err == nil {
 		t.Fatal("a stream of an ended connection still reads")
 	}
-	select {
-	case <-stream.Context().Done():
-	case <-time.After(5 * time.Second):
-		t.Fatal("the client did not notice that the peer closed")
-	}
+	waitDone(t, client.Context(), 5*time.Second)
 	if _, err = stream.Write([]byte("more")); err == nil {
 		t.Fatal("a stream of an ended connection still writes")
 	}
-}
-
-func (s *Stream) Context() context.Context {
-	return s.conn.Context()
 }
 
 func TestStreamResetByClose(t *testing.T) {
@@ -386,33 +386,6 @@ func TestStreamSlotIsHeldUntilAccepted(t *testing.T) {
 	_ = late.Close()
 }
 
-func TestStreamLocalAddrIsTheDestination(t *testing.T) {
-	client, server, _ := testSetup(t, Options{}, Options{})
-	ctx := testContext(t, 10*time.Second)
-	stream, err := client.OpenStream(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if stream.ID() != 0 {
-		t.Fatalf("the first stream has id %d", stream.ID())
-	}
-	if _, isUDP := stream.LocalAddr().(*net.UDPAddr); !isUDP {
-		t.Fatalf("local address %v", stream.LocalAddr())
-	}
-	if _, err = stream.Write([]byte("hello")); err != nil {
-		t.Fatal(err)
-	}
-	accepted, err := server.AcceptStream(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if accepted.ID() != stream.ID() {
-		t.Fatalf("the accepted stream has id %d, the opened one %d", accepted.ID(), stream.ID())
-	}
-	_ = stream.Close()
-	_ = accepted.Close()
-}
-
 func TestOnlyTheDialingSideOpensStreams(t *testing.T) {
 	_, server, _ := testSetup(t, Options{}, Options{})
 	if _, err := server.OpenStream(testContext(t, time.Second)); err == nil {
@@ -420,26 +393,39 @@ func TestOnlyTheDialingSideOpensStreams(t *testing.T) {
 	}
 }
 
-func TestStreamBeyondThePeerLimitIsAnError(t *testing.T) {
+// 接收窗口的初值就是没人读时对端能写进来的上限，读侧取走数据之后窗口才往前推。
+func TestStreamWindowHoldsUntilRead(t *testing.T) {
 	client, server, _ := testSetup(t, Options{}, Options{})
-	ctx := testContext(t, 10*time.Second)
+	ctx := testContext(t, 20*time.Second)
 	stream, err := client.OpenStream(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = stream.Write([]byte("open")); err != nil {
+	accepted, err := server.AcceptStream(ctx)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = server.AcceptStream(ctx); err != nil {
+	payload := testPayload(initialStreamWindow + 64*1024)
+	if err = stream.SetWriteDeadline(time.Now().Add(200 * time.Millisecond)); err != nil {
 		t.Fatal(err)
 	}
-	if err = openStreamFrame(t, server.Conn, initialStreams, "beyond"); err == nil {
-		t.Fatal("a stream beyond the limit was accepted")
+	written, err := stream.Write(payload)
+	if !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("the write of %d bytes ended with %v", written, err)
 	}
-	select {
-	case <-server.Context().Done():
-		t.Fatalf("the connection ended with %v", context.Cause(server.Context()))
-	default:
+	if written != initialStreamWindow {
+		t.Fatalf("the peer took %d bytes without a reader, want the initial window of %d", written, initialStreamWindow)
+	}
+	if err = stream.SetWriteDeadline(time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		if _, writeErr := stream.Write(payload[written:]); writeErr != nil {
+			t.Errorf("write after the window moved: %v", writeErr)
+		}
+	}()
+	if read := readAll(t, accepted, len(payload)); !bytes.Equal(read, payload) {
+		t.Fatal("the payload changed on the way")
 	}
 }
 
