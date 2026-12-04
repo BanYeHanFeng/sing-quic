@@ -143,17 +143,24 @@ func testAccept(t *testing.T, ctx context.Context, peers chan *testPeer) *testPe
 func testDial(t *testing.T, ctx context.Context, socket net.PacketConn, remote net.Addr, credential Credential, options Options) *testPeer {
 	t.Helper()
 	var peer *testPeer
+	newHandler := options.NewHandler
 	options.NewHandler = func(conn *Conn) Handler {
+		if newHandler != nil {
+			return newHandler(conn)
+		}
 		peer = newTestPeer(conn)
 		return peer
 	}
-	_, err := Dial(ctx, socket, remote, credential, options)
+	conn, err := Dial(ctx, socket, remote, credential, options)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_ = peer.CloseWithError(nil)
+		_ = conn.CloseWithError(nil)
 	})
+	if peer == nil {
+		peer = &testPeer{Conn: conn}
+	}
 	return peer
 }
 

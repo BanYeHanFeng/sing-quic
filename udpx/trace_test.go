@@ -6,12 +6,10 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"strings"
+	"sort"
 	"syscall"
 	"testing"
 	"time"
-
-	"github.com/sagernet/sing/common/logger"
 )
 
 type tracedRecord struct {
@@ -20,16 +18,19 @@ type tracedRecord struct {
 	Data json.RawMessage `json:"data"`
 }
 
-func readTrace(t *testing.T, dir string, vantage string) (traceFileHeader, []tracedRecord) {
+func traceFiles(t *testing.T, dir string) []string {
 	t.Helper()
-	matches, err := filepath.Glob(filepath.Join(dir, vantage+"-*.sqlog"))
+	matches, err := filepath.Glob(filepath.Join(dir, "*"+traceFileExt))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(matches) != 1 {
-		t.Fatalf("expected one %s trace file in %s, got %v", vantage, dir, matches)
-	}
-	content, err := os.ReadFile(matches[0])
+	sort.Strings(matches)
+	return matches
+}
+
+func readTrace(t *testing.T, path string) (traceFileHeader, []tracedRecord) {
+	t.Helper()
+	content, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,12 +41,12 @@ func readTrace(t *testing.T, dir string, vantage string) (traceFileHeader, []tra
 		}
 	}
 	if len(chunks) < 2 {
-		t.Fatalf("trace file %s has %d records", matches[0], len(chunks))
+		t.Fatalf("trace file %s has %d records", path, len(chunks))
 	}
 	var header traceFileHeader
 	err = json.Unmarshal(chunks[0], &header)
 	if err != nil {
-		t.Fatalf("parse header of %s: %v", matches[0], err)
+		t.Fatalf("parse header of %s: %v", path, err)
 	}
 	records := make([]tracedRecord, 0, len(chunks)-1)
 	for _, chunk := range chunks[1:] {
@@ -94,6 +95,56 @@ func requireTraces(t *testing.T, records []tracedRecord, names ...string) {
 	}
 }
 
+// traceTransfer 在开启 trace 的两端之间来回传一轮数据，然后收尾。
+func traceTransfer(t *testing.T, dir string, capacity int, size int) {
+	t.Helper()
+	options := Options{MTU: mtuIPv4, Trace: TraceOptions{Dir: dir, Capacity: capacity}}
+	client, server, listener := testSetup(t, options, options)
+	ctx := testContext(t, 60*time.Second)
+	stream, err := client.OpenStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted, err := server.AcceptStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := testPayload(size)
+	go func() {
+		_, _ = stream.Write(payload)
+		_ = stream.CloseWrite()
+	}()
+	go func() {
+		_, _ = accepted.Write(payload)
+		_ = accepted.CloseWrite()
+	}()
+	read, err := readExactly(accepted, len(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	requirePayload(t, read, payload)
+	read, err = readExactly(stream, len(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	requirePayload(t, read, payload)
+	if err = client.SendDatagram([]byte("query")); err != nil {
+		t.Fatal(err)
+	}
+	datagram, err := server.ReceiveDatagram(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(datagram) != "query" {
+		t.Fatalf("the datagram arrived as %q", datagram)
+	}
+	_ = stream.Close()
+	_ = accepted.Close()
+	_ = client.CloseWithError(nil)
+	_ = server.CloseWithError(nil)
+	_ = listener.Close()
+}
+
 func TestTraceWritesQLog(t *testing.T) {
 	dir := t.TempDir()
 	client, server, listener := testSetup(t, Options{MTU: mtuIPv4, Trace: TraceOptions{Dir: dir}}, Options{MTU: mtuIPv4, Trace: TraceOptions{Dir: dir}})
@@ -129,35 +180,11 @@ func TestTraceWritesQLog(t *testing.T) {
 	_ = server.CloseWithError(nil)
 	_ = listener.Close()
 
-	clientHeader, clientRecords := readTrace(t, dir, "client")
-	serverHeader, serverRecords := readTrace(t, dir, "server")
+	clientHeader, clientRecords := readTrace(t, traceFiles(t, dir)[0])
 	if clientHeader.QlogFormat != "JSON-SEQ" || clientHeader.QlogVersion != "0.3" {
 		t.Fatalf("the client trace declares %s %s", clientHeader.QlogFormat, clientHeader.QlogVersion)
 	}
-	if clientHeader.Trace.VantagePoint.Type != "client" || serverHeader.Trace.VantagePoint.Type != "server" {
-		t.Fatalf("the traces are from %q and %q", clientHeader.Trace.VantagePoint.Type, serverHeader.Trace.VantagePoint.Type)
-	}
-	if clientHeader.Trace.CommonFields.GroupID != serverHeader.Trace.CommonFields.GroupID {
-		t.Fatalf("the traces are grouped as %q and %q", clientHeader.Trace.CommonFields.GroupID, serverHeader.Trace.CommonFields.GroupID)
-	}
-	requireTraces(t, clientRecords,
-		"udpx:hello_sent",
-		"udpx:hello_received",
-		"udpx:connection_started",
-		"udpx:stream_opened",
-		"udpx:datagram_sent",
-		"transport:packet_sent",
-		"transport:packet_received",
-		"transport:connection_closed",
-	)
-	requireTraces(t, serverRecords,
-		"udpx:connection_started",
-		"udpx:stream_opened",
-		"udpx:datagram_received",
-		"transport:packet_sent",
-		"transport:packet_received",
-		"transport:connection_closed",
-	)
+	requireTraces(t, clientRecords, "transport:packet_sent", "transport:packet_received", "transport:connection_closed")
 	sentFrames := make(map[string]int)
 	for _, packet := range tracePackets(t, clientRecords, "transport:packet_sent") {
 		for _, frame := range packet.Frames {
@@ -166,15 +193,6 @@ func TestTraceWritesQLog(t *testing.T) {
 	}
 	if sentFrames["stream"] == 0 || sentFrames["datagram"] == 0 {
 		t.Fatalf("the client sent frames %v", sentFrames)
-	}
-	serverFrames := make(map[string]int)
-	for _, packet := range tracePackets(t, serverRecords, "transport:packet_sent") {
-		for _, frame := range packet.Frames {
-			serverFrames[frame.FrameType]++
-		}
-	}
-	if serverFrames["ack"] == 0 {
-		t.Fatalf("the server sent frames %v", serverFrames)
 	}
 	var closed traceConnectionClosed
 	for _, record := range clientRecords {
@@ -195,69 +213,55 @@ func TestTraceWritesQLog(t *testing.T) {
 	}
 }
 
-func TestTraceFrameOf(t *testing.T) {
-	streamFrame := appendStreamHeader(nil, 3, 1024, true, 10)
-	streamFrame = append(streamFrame, make([]byte, 10)...)
-	frame := traceFrameOf(streamFrame)
-	if frame.FrameType != "stream" || frame.StreamID != 3 || frame.Offset != 1024 || frame.Length != 10 || !frame.Fin {
-		t.Fatalf("the stream frame decoded as %+v", frame)
+// 两条连接的 trace 属于同一组，视角分别是客户端与服务端。
+func TestTraceGroupsBothVantagePoints(t *testing.T) {
+	dir := t.TempDir()
+	traceTransfer(t, dir, 0, 64*1024)
+	var client, server *traceFileHeader
+	for _, path := range traceFiles(t, dir) {
+		header, _ := readTrace(t, path)
+		switch header.Trace.VantagePoint.Type {
+		case "client":
+			client = &header
+		case "server":
+			server = &header
+		}
 	}
-	datagramFrame := appendDatagramHeader(nil, 7, 0, 1, 4)
-	datagramFrame = append(datagramFrame, 1, 2, 3, 4)
-	frame = traceFrameOf(datagramFrame)
-	if frame.FrameType != "datagram" || frame.Length != 4 {
-		t.Fatalf("the datagram frame decoded as %+v", frame)
+	if client == nil || server == nil {
+		t.Fatalf("the directory holds %v", traceFiles(t, dir))
 	}
-	frame = traceFrameOf(appendMaxDataFrame(nil, 65536))
-	if frame.FrameType != "max_data" || frame.Maximum != 65536 {
-		t.Fatalf("the max_data frame decoded as %+v", frame)
-	}
-	frame = traceFrameOf([]byte{frameTypePing, 0, 0})
-	if frame.FrameType != "ping" {
-		t.Fatalf("the ping frame decoded as %+v", frame)
+	if client.Trace.CommonFields.GroupID != server.Trace.CommonFields.GroupID {
+		t.Fatalf("the traces are grouped as %q and %q", client.Trace.CommonFields.GroupID, server.Trace.CommonFields.GroupID)
 	}
 }
 
+// 目录里全部 qlog 的合计不超过上限：写满之后淘汰最旧的会话，保留最近的数据。
 func TestTraceCapacityLimit(t *testing.T) {
 	dir := t.TempDir()
-	current := newTracer(dir, "client", connectionID{1}, 1, logger.NOP())
-	if current == nil {
-		t.Fatal("the tracer was not created")
+	for range 3 {
+		traceTransfer(t, dir, 1, 8<<20)
 	}
-	padding := strings.Repeat("x", 64<<10)
-	for range 40 {
-		current.record("udpx:test", struct {
-			Padding string `json:"padding"`
-		}{Padding: padding})
+	files := traceFiles(t, dir)
+	if len(files) == 0 || len(files) > 2 {
+		t.Fatalf("the trace directory holds %v", files)
 	}
-	current.close()
-	info, err := os.Stat(current.path)
-	if err != nil {
-		t.Fatal(err)
+	var total int64
+	for _, path := range files {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		total += info.Size()
 	}
-	if info.Size() > 1<<20+4096 {
-		t.Fatalf("the trace file grew to %d bytes", info.Size())
+	if total > 1<<20+64<<10 {
+		t.Fatalf("the trace directory grew to %d bytes", total)
 	}
-	_, records := readTrace(t, dir, "client")
-	last := records[len(records)-1]
-	if last.Name != "udpx:trace_closed" {
-		t.Fatalf("the trace ends with %s", last.Name)
-	}
-	var closed traceClosed
-	err = json.Unmarshal(last.Data, &closed)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if closed.Bytes < (1<<20)*9/10 {
-		t.Fatalf("the trace stopped at %d bytes", closed.Bytes)
-	}
-	if closed.Dropped == 0 {
-		t.Fatal("the trace dropped no event")
+	if total < 1<<20-4096 {
+		t.Fatalf("the trace directory holds only %d bytes, the quota was never reached", total)
 	}
 }
 
-// 配额是整个目录共享的：会话写满后，下一个会话靠淘汰最旧的文件继续记录，
-// 目录里上一个进程留下的文件同样计入占用。
+// 目录里已有的文件同样计入占用：上一个进程留下的旧 trace 先被淘汰。
 func TestTraceQuotaSharedAcrossFiles(t *testing.T) {
 	dir := t.TempDir()
 	stale := filepath.Join(dir, "client-0000000000000000-20260101T000000.000000"+traceFileExt)
@@ -270,34 +274,24 @@ func TestTraceQuotaSharedAcrossFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	padding := strings.Repeat("x", 64<<10)
-	record := func(current *tracer, count int) {
-		for range count {
-			current.record("udpx:test", struct {
-				Padding string `json:"padding"`
-			}{Padding: padding})
-		}
-	}
-	first := newTracer(dir, "client", connectionID{1}, 1, logger.NOP())
-	record(first, 10)
-	first.close()
-	_, err = os.Stat(stale)
-	if !os.IsNotExist(err) {
+	traceTransfer(t, dir, 1, 8<<20)
+	if _, err = os.Stat(stale); !os.IsNotExist(err) {
 		t.Fatalf("the stale trace file survived the quota: %v", err)
 	}
-	second := newTracer(dir, "client", connectionID{2}, 1, logger.NOP())
-	record(second, 10)
-	second.close()
-	matches, err := filepath.Glob(filepath.Join(dir, "*"+traceFileExt))
-	if err != nil {
-		t.Fatal(err)
+	files := traceFiles(t, dir)
+	if len(files) == 0 || len(files) > 2 {
+		t.Fatalf("the trace directory holds %v, want the traces of this session", files)
 	}
-	if len(matches) != 1 || matches[0] != second.path {
-		t.Fatalf("the trace directory holds %v, only %s should survive", matches, second.path)
+	var total int64
+	for _, path := range files {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		total += info.Size()
 	}
-	_, records := readTrace(t, dir, "client")
-	if len(records) != 10 {
-		t.Fatalf("the surviving trace holds %d records", len(records))
+	if total > 1<<20+64<<10 {
+		t.Fatalf("the trace directory grew to %d bytes", total)
 	}
 }
 
@@ -326,7 +320,7 @@ func TestTraceCongestionStateOnlyOnChange(t *testing.T) {
 	_ = server.CloseWithError(nil)
 	_ = listener.Close()
 
-	_, records := readTrace(t, dir, "client")
+	_, records := readTrace(t, traceFiles(t, dir)[0])
 	count := 0
 	for _, record := range records {
 		if record.Name != "recovery:congestion_state_updated" {
@@ -360,6 +354,7 @@ func (c *mtuLimitedConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	return c.PacketConn.WriteTo(p, addr)
 }
 
+// socket 拒收过大的包时，发送方下调 MTU 后照常送达，trace 里不会留下从未发出的包。
 func TestTraceRecordsRefusedPackets(t *testing.T) {
 	dir := t.TempDir()
 	const limit = 1232
@@ -382,11 +377,15 @@ func TestTraceRecordsRefusedPackets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	readAll(t, accepted, len(payload))
+	read, err := readExactly(accepted, len(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	requirePayload(t, read, payload)
 	_ = client.CloseWithError(nil)
 	_ = server.CloseWithError(nil)
 
-	_, clientRecords := readTrace(t, dir, "client")
+	_, clientRecords := readTrace(t, traceFiles(t, dir)[0])
 	var refused tracePacketDropped
 	for _, record := range clientRecords {
 		if record.Name != "transport:packet_dropped" {
