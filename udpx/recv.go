@@ -47,7 +47,7 @@ func (c *Conn) handlePacket(packet []byte, source net.Addr) error {
 	}
 	err = c.handlePayload(packetHeader.PacketNumber, payload, len(packet), time.Now())
 	if err != nil {
-		c.shutdown(err, true)
+		c.close(err, true)
 	}
 	return err
 }
@@ -104,7 +104,7 @@ func (c *Conn) handlePayload(packetNumber uint64, payload []byte, packetSize int
 			c.recordPacketReceived(packetNumber, packetSize, frames)
 			c.closedByPeer.Store(true)
 			c.rxDone(packetNumber, ackEliciting, now)
-			c.shutdown(code.err(), false)
+			c.close(code.err(), false)
 			return nil
 		case frameTypeAck:
 			err = c.handleAck(body, now)

@@ -39,8 +39,6 @@ const (
 	helloRetransmitInterval = 250 * time.Millisecond
 
 	defaultHandshakeTimeout = 10 * time.Second
-
-	writeDrainTimeout = 100 * time.Millisecond
 )
 
 type Options struct {
@@ -114,10 +112,8 @@ type Conn struct {
 
 	ctx        context.Context
 	cancel     context.CancelCauseFunc
-	finishMu   sync.Mutex
-	finished   bool
+	closeOnce  sync.Once
 	finishDone chan struct{}
-	sendDone   chan struct{}
 	sendWake   chan struct{}
 
 	peerAddr     atomic.Pointer[net.Addr]
@@ -160,7 +156,6 @@ func newConn(socket net.PacketConn, io udpio.Conn, result handshakeResult, peer 
 		cancel:     cancel,
 		finishDone: make(chan struct{}),
 		sendWake:   make(chan struct{}, 1),
-		sendDone:   make(chan struct{}),
 		streams:    make(map[uint32]*Stream),
 		outbound: outboundStreamGate{
 			credit:     initialStreams,
@@ -237,87 +232,72 @@ func (c *Conn) KeyID() [keyIDLen]byte {
 }
 
 func (c *Conn) CloseWithError(err error) error {
-	c.shutdown(err, true)
+	c.close(err, true)
 	return nil
 }
 
-// fail 记录致命原因并可选地通知对端。幂等，不等待。
-func (c *Conn) fail(cause error, notifyPeer bool) {
-	c.sendMu.Lock()
-	changed := c.send.fail(cause, notifyPeer)
-	c.sendMu.Unlock()
-	if changed {
-		c.wake()
-	}
-}
-
-// cause 本次连接结束的原因。
-func (c *Conn) cause() error {
-	c.sendMu.Lock()
-	defer c.sendMu.Unlock()
-	if c.send.cause != nil {
-		return c.send.cause
-	}
-	return net.ErrClosed
-}
-
-// finish 取消 ctx、结束所有流、释放 socket、通知 handler，恰好执行一次。
-// 后来的调用者会在收尾完成后再返回，OnClose 因此可能晚于 CloseWithError，
-// 但 OnClose 里再调 CloseWithError 也不会自锁。
-func (c *Conn) finish(cause error) {
-	c.finishMu.Lock()
-	if c.finished {
-		done := c.finishDone
-		c.finishMu.Unlock()
-		<-done
-		return
-	}
-	c.finished = true
-	c.finishMu.Unlock()
-	if cause == nil {
-		cause = net.ErrClosed
-	}
-	c.logDebug("connection closed: ", cause)
-	trigger, code := traceCloseOf(cause)
-	initiator := "local"
-	if c.closedByPeer.Load() {
-		initiator = "remote"
-	}
-	c.tracer.record("transport:connection_closed", traceConnectionClosed{
-		Initiator: initiator,
-		Trigger:   trigger,
-		ErrorCode: int(code),
-		Reason:    cause.Error(),
+// close 结束连接：直接给对端发一个 CLOSE，然后收尾。恰好执行一次，
+// 后来的调用者等收尾完成后再返回；OnClose 由发起关闭的一方在收尾之后调用，
+// 所以 OnClose 里再调 CloseWithError 也不会自锁。
+func (c *Conn) close(cause error, notifyPeer bool) {
+	first := false
+	c.closeOnce.Do(func() {
+		first = true
+		if cause == nil {
+			cause = net.ErrClosed
+		}
+		c.cancel(cause)
+		c.sendMu.Lock()
+		c.send.discard()
+		packetNumber := c.send.sendPacket
+		c.send.sendPacket++
+		c.sendMu.Unlock()
+		if notifyPeer {
+			c.writeClose(packetNumber, cause)
+		}
+		c.logDebug("connection closed: ", cause)
+		trigger, code := traceCloseOf(cause)
+		initiator := "local"
+		if c.closedByPeer.Load() {
+			initiator = "remote"
+		}
+		c.tracer.record("transport:connection_closed", traceConnectionClosed{
+			Initiator: initiator,
+			Trigger:   trigger,
+			ErrorCode: int(code),
+			Reason:    cause.Error(),
+		})
+		c.closeStreams(cause)
+		if c.ownsSocket {
+			socket, _ := c.currentSocket()
+			_ = socket.Close()
+		}
+		if c.onClose != nil {
+			c.onClose()
+		}
+		c.tracer.close()
+		close(c.finishDone)
 	})
-	c.cancel(cause)
-	c.closeStreams(cause)
-	if c.ownsSocket {
-		socket, _ := c.currentSocket()
-		_ = socket.Close()
-	}
-	if c.onClose != nil {
-		c.onClose()
-	}
-	c.tracer.close()
-	close(c.finishDone)
-	if c.handler != nil {
+	if first && c.handler != nil {
 		c.handler.OnClose(c, cause)
 	}
 }
 
-// finishFromLoop 发送循环排空自己的队列后收尾。
-func (c *Conn) finishFromLoop() {
-	c.finish(c.cause())
-}
-
-// shutdown 外部关闭：先通知对端，给它一点时间发出 CLOSE，然后收尾。
-func (c *Conn) shutdown(cause error, notifyPeer bool) {
-	c.fail(cause, notifyPeer)
-	select {
-	case <-c.sendDone:
-	case <-time.After(writeDrainTimeout):
-	}
-	c.finish(c.cause())
+// writeClose 直接写一个只带 CLOSE 帧的包：不进队列、不等排空、不重传。
+func (c *Conn) writeClose(packetNumber uint64, cause error) {
+	payload := appendCloseFrame(nil, closeCodeOf(cause))
+	packet := make([]byte, headerLen+len(payload)+tagLen)
+	header{ConnectionID: c.peerID, Type: packetTypeData, PacketNumber: packetNumber}.appendTo(packet[:0])
+	copy(packet[headerLen:], payload)
+	c.sendCipher.seal(packet, headerLen, packetNumber)
+	c.writeMu.Lock()
+	written, err := c.currentIO().WritePackets([]udpio.Packet{{Data: packet, Addr: c.RemoteAddr()}})
+	c.writeMu.Unlock()
+	c.traceBatch([]traceSent{{
+		frames:       []traceFrame{traceFrameOf(payload)},
+		packetNumber: packetNumber,
+		size:         len(packet),
+	}}, written, err)
 }
 
 func (c *Conn) closeStreams(cause error) {
@@ -370,7 +350,7 @@ func Dial(ctx context.Context, socket net.PacketConn, remote net.Addr, credentia
 	c.handler = options.NewHandler(c)
 	if c.handler == nil {
 		rejected := E.New("the handler rejected the connection")
-		c.finish(rejected)
+		c.close(rejected, false)
 		return nil, rejected
 	}
 	go c.sendLoop()
@@ -391,7 +371,7 @@ func (c *Conn) Migrate(socket net.PacketConn, remote net.Addr) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	c.sendMu.Lock()
-	if c.send.closing || c.ctx.Err() != nil {
+	if c.ctx.Err() != nil {
 		c.sendMu.Unlock()
 		return net.ErrClosed
 	}
@@ -421,7 +401,7 @@ func (c *Conn) Migrate(socket net.PacketConn, remote net.Addr) error {
 // rebound 对端换了网络：路径状态按新路径重来，流与通道保留。
 func (c *Conn) rebound() {
 	c.sendMu.Lock()
-	if c.send.closing {
+	if c.ctx.Err() != nil {
 		c.sendMu.Unlock()
 		return
 	}
@@ -500,7 +480,7 @@ func (c *Conn) recvLoop(io udpio.Conn, generation uint64) {
 				if c.socketGen.Load() != generation {
 					return
 				}
-				c.shutdown(net.ErrClosed, false)
+				c.close(net.ErrClosed, false)
 				return
 			}
 			continue

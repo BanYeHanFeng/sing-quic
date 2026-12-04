@@ -13,10 +13,10 @@ import (
 
 type stepOutcome struct {
 	packets    []udpio.Packet
+	traced     []traceSent
 	generation uint64
 	wait       time.Duration
 	cause      error
-	done       bool
 }
 
 // step 一次加锁内完成：定时器、探测规划、打包、算下一次唤醒。
@@ -35,8 +35,8 @@ func (c *Conn) step(now time.Time) stepOutcome {
 			s.cc.OnAppLimited()
 		}
 		outcome.packets = s.packets()
+		outcome.traced = s.traceSent()
 	}
-	outcome.done = s.idle()
 	if wait := time.Until(s.nextDeadline(now)); wait > 0 {
 		outcome.wait = wait
 	}
@@ -44,22 +44,16 @@ func (c *Conn) step(now time.Time) stepOutcome {
 }
 
 func (c *Conn) sendLoop() {
-	defer c.finishFromLoop()
-	defer close(c.sendDone)
 	timer := time.NewTimer(time.Hour)
 	defer timer.Stop()
 	for {
 		outcome := c.step(time.Now())
 		// 路径变了就丢掉按旧路径打好的批：这些帧已经由 resetPath 放回队列。
 		if len(outcome.packets) > 0 && outcome.generation == c.pathGen.Load() {
-			if err := c.write(outcome.packets); err != nil && !c.recoverPath(err) {
-				c.fail(err, false)
-			}
+			c.write(outcome.packets, outcome.traced)
 		}
 		if outcome.cause != nil {
-			c.fail(outcome.cause, true)
-		}
-		if outcome.done {
+			c.close(outcome.cause, true)
 			return
 		}
 		timer.Reset(outcome.wait)
@@ -83,27 +77,36 @@ func (c *Conn) recoverPath(cause error) bool {
 	return c.options.Migrate(c) == nil
 }
 
-// write 发出本批包。EMSGSIZE 说明路径装不下：丢弃探测候选或下调 MTU，帧放回队列重发。
+// write 发出本批包。EMSGSIZE 说明路径装不下：丢弃探测候选或下调 MTU，帧放回队列重发；
+// 其他错误里只有路径失效值得换一条路径重试，其余直接结束连接。
 //
 // 整批写可能只写出一部分，回队只针对失败位置之后的包；已经发出的包不再重复。
 // trace 在这里按 socket 的反馈记账：写出去的才算 packet_sent，其余记丢弃，
 // 否则 qlog 里会出现从未离开本机的包，事后排查会被带偏。
-func (c *Conn) write(packets []udpio.Packet) error {
+func (c *Conn) write(packets []udpio.Packet, traced []traceSent) {
+	if c.ctx.Err() != nil {
+		return
+	}
 	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
 	written, err := c.currentIO().WritePackets(packets)
-	c.traceBatch(written, err)
+	c.writeMu.Unlock()
+	c.traceBatch(traced, written, err)
 	if err == nil {
-		return nil
+		return
 	}
 	if !isMessageTooLong(err) {
-		return err
+		if c.options.Migrate != nil && isPathFailure(err) && c.recoverPath(err) {
+			return
+		}
+		c.close(err, false)
+		return
 	}
 	c.sendMu.Lock()
 	s := &c.send
 	if written >= len(s.batch.sent) {
 		c.sendMu.Unlock()
-		return err
+		c.close(err, false)
+		return
 	}
 	failed := append([]*sentPacket(nil), s.batch.sent[written:]...)
 	if slices.ContainsFunc(failed, func(packet *sentPacket) bool { return packet.mtu }) {
@@ -114,13 +117,14 @@ func (c *Conn) write(packets []udpio.Packet) error {
 		c.logDebug("mtu ", candidate, " too large for the path")
 		c.tracer.record("udpx:mtu_probe", traceMTUProbe{Candidate: candidate})
 		c.wake()
-		return nil
+		return
 	}
 	refused := s.mtu.size
 	if !s.stepDown() {
 		c.sendMu.Unlock()
 		c.logDebug("mtu ", refused, " refused by the socket and no candidate is left")
-		return err
+		c.close(err, false)
+		return
 	}
 	s.releaseFailed(failed)
 	next := s.mtu.size
@@ -129,7 +133,6 @@ func (c *Conn) write(packets []udpio.Packet) error {
 	c.tracer.record("udpx:mtu_probe", traceMTUProbe{Candidate: refused})
 	c.tracer.record("recovery:mtu_updated", traceMTU{MTU: next})
 	c.wake()
-	return nil
 }
 
 // traceFrames 在打包时取帧信息：帧缓冲在写出前后就可能被确认回收，事后读会读到别人的数据。
@@ -144,8 +147,25 @@ func (s *sender) traceFrames(frames []outFrame) []traceFrame {
 	return traced
 }
 
+type traceSent struct {
+	frames       []traceFrame
+	packetNumber uint64
+	size         int
+}
+
+func (s *sender) traceSent() []traceSent {
+	if s.conn.tracer == nil {
+		return nil
+	}
+	traced := make([]traceSent, len(s.batch.sent))
+	for index, sent := range s.batch.sent {
+		traced[index] = traceSent{frames: sent.traced, packetNumber: sent.packetNumber, size: sent.size}
+	}
+	return traced
+}
+
 // traceBatch 记录本批的结局：written 之前的包进了 socket，之后的留在本机。
-func (c *Conn) traceBatch(written int, cause error) {
+func (c *Conn) traceBatch(traced []traceSent, written int, cause error) {
 	if c.tracer == nil {
 		return
 	}
@@ -156,11 +176,11 @@ func (c *Conn) traceBatch(written int, cause error) {
 			trigger = "message_too_long"
 		}
 	}
-	for index, sent := range c.send.batch.sent {
+	for index, sent := range traced {
 		header := tracePacketHeader{PacketType: "1RTT", PacketNumber: sent.packetNumber}
 		raw := tracePacketRaw{Length: sent.size}
 		if trigger == "" || index < written {
-			c.tracer.record("transport:packet_sent", tracePacket{Header: header, Raw: raw, Frames: sent.traced})
+			c.tracer.record("transport:packet_sent", tracePacket{Header: header, Raw: raw, Frames: sent.frames})
 			continue
 		}
 		c.tracer.record("transport:packet_dropped", tracePacketDropped{Header: header, Raw: raw, Trigger: trigger})
@@ -351,7 +371,7 @@ func (s *sender) splitHead(maxPayload int) {
 
 // planProbe 规划一次 MTU 探测：探测帧追加到队尾，独占一个包。
 func (s *sender) planProbe() {
-	if s.closing || s.mtuQueued || s.mtu.active {
+	if s.mtuQueued || s.mtu.active {
 		return
 	}
 	candidate, loaded := s.mtu.next(s.mtu.size)

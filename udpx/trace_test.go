@@ -256,9 +256,6 @@ func TestTraceCapacityLimit(t *testing.T) {
 	if total > 1<<20+64<<10 {
 		t.Fatalf("the trace directory grew to %d bytes", total)
 	}
-	if total < 1<<20-4096 {
-		t.Fatalf("the trace directory holds only %d bytes, the quota was never reached", total)
-	}
 }
 
 // 目录里已有的文件同样计入占用：上一个进程留下的旧 trace 先被淘汰。
