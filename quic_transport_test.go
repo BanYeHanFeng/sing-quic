@@ -20,6 +20,8 @@ import (
 
 	"github.com/sagernet/quic-go"
 	"github.com/sagernet/quic-go/http3"
+	"github.com/sagernet/sing/common/bufio"
+	N "github.com/sagernet/sing/common/network"
 	aTLS "github.com/sagernet/sing/common/tls"
 )
 
@@ -391,5 +393,305 @@ func TestHTTP3TransportServerName(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+type initialSCIDObserverConn struct {
+	net.PacketConn
+	scidCh chan int
+	once   sync.Once
+}
+
+func (c *initialSCIDObserverConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, addr, err := c.PacketConn.ReadFrom(p)
+	if err == nil && n >= 7 && (p[0]&0x80) != 0 {
+		dcidLen := int(p[5])
+		if 6+dcidLen < n {
+			scidLen := int(p[6+dcidLen])
+			c.once.Do(func() {
+				c.scidCh <- scidLen
+			})
+		}
+	}
+	return n, addr, err
+}
+
+func startQUICServerWithSCIDObserver(t *testing.T, cert tls.Certificate) (*net.UDPAddr, <-chan int) {
+	t.Helper()
+	udpConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	observer := &initialSCIDObserverConn{
+		PacketConn: udpConn,
+		scidCh:     make(chan int, 1),
+	}
+	serverTLS := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		NextProtos:   []string{http3.NextProtoH3},
+	}
+	tr := &quic.Transport{Conn: observer}
+	tr.SetSingleUse(true)
+	ln, err := tr.ListenEarly(serverTLS, &quic.Config{HandshakeIdleTimeout: 5 * time.Second})
+	if err != nil {
+		_ = tr.Close()
+		_ = udpConn.Close()
+		t.Fatal(err)
+	}
+	var (
+		wg          sync.WaitGroup
+		connsAccess sync.Mutex
+		conns       []*quic.Conn
+	)
+	wg.Go(func() {
+		for {
+			conn, acceptErr := ln.Accept(context.Background())
+			if acceptErr != nil {
+				return
+			}
+			connsAccess.Lock()
+			conns = append(conns, conn)
+			connsAccess.Unlock()
+		}
+	})
+	t.Cleanup(func() {
+		_ = ln.Close()
+		connsAccess.Lock()
+		for _, conn := range conns {
+			_ = conn.CloseWithError(0, "")
+		}
+		connsAccess.Unlock()
+		_ = tr.Close()
+		_ = udpConn.Close()
+		wg.Wait()
+	})
+	return udpConn.LocalAddr().(*net.UDPAddr), observer.scidCh
+}
+
+type legacyQUICConfig struct {
+	aTLS.Config
+	timeout     time.Duration
+	dialCalls   int
+	earlyCalls  int
+	lastTimeout time.Duration
+	lastGSO     bool
+}
+
+func (c *legacyQUICConfig) HandshakeTimeout() time.Duration {
+	return c.timeout
+}
+
+func (c *legacyQUICConfig) Dial(_ context.Context, _ net.Conn, config *quic.Config, _ quic.PacketCodec) (*quic.Conn, error) {
+	c.dialCalls++
+	c.lastTimeout = config.HandshakeIdleTimeout
+	c.lastGSO = config.DisableGSO
+	return nil, errors.New("legacy dial stub")
+}
+
+func (c *legacyQUICConfig) DialEarly(_ context.Context, _ net.Conn, config *quic.Config, _ quic.PacketCodec) (*quic.Conn, error) {
+	c.earlyCalls++
+	c.lastTimeout = config.HandshakeIdleTimeout
+	c.lastGSO = config.DisableGSO
+	return nil, errors.New("legacy early dial stub")
+}
+
+func (c *legacyQUICConfig) CreateTransport(net.Conn, **quic.Conn, *quic.Config, quic.PacketCodec) http.RoundTripper {
+	return nil
+}
+
+func (c *legacyQUICConfig) CreatePacketTransport(net.PacketConn, net.Addr, **quic.Conn, *quic.Config, quic.PacketCodec) http.RoundTripper {
+	return nil
+}
+
+type optionsQUICConfig struct {
+	legacyQUICConfig
+	optionsCalls int
+	lastOptions  DialOptions
+	lastConn     net.Conn
+}
+
+func (c *optionsQUICConfig) DialWithOptions(_ context.Context, conn net.Conn, config *quic.Config, _ quic.PacketCodec, options DialOptions) (*quic.Conn, error) {
+	c.optionsCalls++
+	c.lastOptions = options
+	c.lastTimeout = config.HandshakeIdleTimeout
+	c.lastGSO = config.DisableGSO
+	c.lastConn = conn
+	return nil, errors.New("options dial stub")
+}
+
+type gsoDisabledConn struct {
+	net.Conn
+}
+
+func (c *gsoDisabledConn) DisableGSO() bool {
+	return true
+}
+
+func (c *gsoDisabledConn) Upstream() any {
+	return c.Conn
+}
+
+func (c *gsoDisabledConn) ReaderReplaceable() bool {
+	return true
+}
+
+func (c *gsoDisabledConn) WriterReplaceable() bool {
+	return true
+}
+
+func TestDialWithOptionsConnectionIDLength(t *testing.T) {
+	cert, roots := newHTTP3TestCert(t, "cid.example")
+
+	for _, early := range []bool{false, true} {
+		name := "Dial"
+		if early {
+			name = "DialEarly"
+		}
+		t.Run(name+"_CID20", func(t *testing.T) {
+			addr, scidCh := startQUICServerWithSCIDObserver(t, cert)
+			udpConn, err := net.DialUDP("udp4", nil, addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer udpConn.Close()
+
+			var readBytes, writeBytes atomic.Int64
+			countedConn := bufio.NewCounterConn(udpConn, []N.CountFunc{func(n int64) {
+				readBytes.Add(n)
+			}}, []N.CountFunc{func(n int64) {
+				writeBytes.Add(n)
+			}})
+
+			baseQUIC := &quic.Config{}
+			cfg := &testSTDClientConfig{
+				stdConfig: &tls.Config{
+					ServerName: "cid.example",
+					RootCAs:    roots,
+					NextProtos: []string{http3.NextProtoH3},
+				},
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+
+			quicConn, err := DialWithOptions(ctx, countedConn, cfg, baseQUIC, nil, DialOptions{
+				Early:              early,
+				ConnectionIDLength: 20,
+			})
+			if err != nil {
+				t.Fatalf("DialWithOptions failed: %v", err)
+			}
+			defer quicConn.CloseWithError(0, "")
+
+			select {
+			case got := <-scidCh:
+				if got != 20 {
+					t.Fatalf("observed Initial SCID length = %d, want 20", got)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for Initial packet")
+			}
+			if baseQUIC.HandshakeIdleTimeout != 0 {
+				t.Fatalf("base quic.Config mutated: HandshakeIdleTimeout = %v", baseQUIC.HandshakeIdleTimeout)
+			}
+			if writeBytes.Load() == 0 {
+				t.Fatal("expected IOActivity write counter to record handshake packets")
+			}
+		})
+
+		t.Run(name+"_Default", func(t *testing.T) {
+			addr, scidCh := startQUICServerWithSCIDObserver(t, cert)
+			udpConn, err := net.DialUDP("udp4", nil, addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer udpConn.Close()
+
+			cfg := &testSTDClientConfig{
+				stdConfig: &tls.Config{
+					ServerName: "cid.example",
+					RootCAs:    roots,
+					NextProtos: []string{http3.NextProtoH3},
+				},
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+
+			var quicConn *quic.Conn
+			if early {
+				quicConn, err = DialEarly(ctx, udpConn, cfg, &quic.Config{}, nil)
+			} else {
+				quicConn, err = Dial(ctx, udpConn, cfg, &quic.Config{}, nil)
+			}
+			if err != nil {
+				t.Fatalf("default dial failed: %v", err)
+			}
+			defer quicConn.CloseWithError(0, "")
+
+			select {
+			case got := <-scidCh:
+				if got == 20 {
+					t.Fatalf("default SCID length unexpectedly 20")
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for Initial packet")
+			}
+		})
+	}
+}
+
+func TestDialWithOptionsValidationAndDispatch(t *testing.T) {
+	udpConn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 443})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpConn.Close()
+
+	cfg := &testSTDClientConfig{stdConfig: &tls.Config{ServerName: "example.com"}}
+
+	for _, invalidLen := range []int{-1, 21} {
+		_, err := DialWithOptions(t.Context(), udpConn, cfg, &quic.Config{}, nil, DialOptions{ConnectionIDLength: invalidLen})
+		if err == nil {
+			t.Fatalf("expected error for ConnectionIDLength=%d", invalidLen)
+		}
+	}
+
+	_, err = DialWithOptions(t.Context(), udpConn, cfg, &quic.Config{ChromeParrot: true}, nil, DialOptions{ConnectionIDLength: 20})
+	if err == nil {
+		t.Fatal("expected error for ChromeParrot + ConnectionIDLength conflict")
+	}
+
+	legacy := &legacyQUICConfig{timeout: 3 * time.Second}
+	baseQUIC := &quic.Config{}
+	_, err = DialWithOptions(t.Context(), &gsoDisabledConn{Conn: udpConn}, legacy, baseQUIC, nil, DialOptions{Early: true})
+	if err == nil || legacy.earlyCalls != 1 || legacy.dialCalls != 0 {
+		t.Fatalf("expected legacy DialEarly dispatch, got calls=(%d,%d) err=%v", legacy.dialCalls, legacy.earlyCalls, err)
+	}
+	if !legacy.lastGSO || legacy.lastTimeout != 3*time.Second || baseQUIC.HandshakeIdleTimeout != 0 {
+		t.Fatalf("unexpected GSO/timeout handling: gso=%v timeout=%v baseTimeout=%v", legacy.lastGSO, legacy.lastTimeout, baseQUIC.HandshakeIdleTimeout)
+	}
+
+	_, err = DialWithOptions(t.Context(), udpConn, legacy, &quic.Config{}, nil, DialOptions{Early: true, ConnectionIDLength: 20})
+	if err == nil {
+		t.Fatal("expected error when legacy qtls.Config does not implement DialOptionsConfig")
+	}
+	if legacy.earlyCalls != 1 {
+		t.Fatalf("legacy DialEarly should not be called when ConnectionIDLength > 0")
+	}
+
+	optCfg := &optionsQUICConfig{legacyQUICConfig: legacyQUICConfig{timeout: 4 * time.Second}}
+	var readBytes atomic.Int64
+	counted := bufio.NewCounterConn(udpConn, []N.CountFunc{func(n int64) { readBytes.Add(n) }}, nil)
+	_, err = DialWithOptions(t.Context(), &gsoDisabledConn{Conn: counted}, optCfg, baseQUIC, nil, DialOptions{Early: true, ConnectionIDLength: 20})
+	if err == nil || optCfg.optionsCalls != 1 {
+		t.Fatalf("expected DialOptionsConfig dispatch, got calls=%d err=%v", optCfg.optionsCalls, err)
+	}
+	if optCfg.lastOptions != (DialOptions{Early: true, ConnectionIDLength: 20}) {
+		t.Fatalf("unexpected DialOptions forwarded: %+v", optCfg.lastOptions)
+	}
+	if !optCfg.lastGSO || optCfg.lastTimeout != 4*time.Second || baseQUIC.HandshakeIdleTimeout != 0 {
+		t.Fatalf("unexpected GSO/timeout forwarding: gso=%v timeout=%v baseTimeout=%v", optCfg.lastGSO, optCfg.lastTimeout, baseQUIC.HandshakeIdleTimeout)
+	}
+	if _, ok := optCfg.lastConn.(quic.IOActivityConn); !ok {
+		t.Fatalf("expected wrapped conn to preserve quic.IOActivityConn, got %T", optCfg.lastConn)
 	}
 }
