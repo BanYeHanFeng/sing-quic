@@ -132,9 +132,9 @@ func (c *Client) dialSession(generation uint64) (*session, error) {
 		current = newSession(c.ctx, conn, c.logger, "to "+c.serverAddr.String(), c.forgetSession, nil)
 		return current
 	}
-	options.Migrate = func(conn *udpx.Conn) error {
+	options.NewPath = func() (net.PacketConn, net.Addr, error) {
 		c.logger.Debug("QUICX path failed: server=", c.serverAddr)
-		return c.migrateConn(conn)
+		return c.newPath()
 	}
 	_, err = udpx.Dial(c.ctx, bindPacketConn(udpConn), remote, c.credential, options)
 	if err != nil {
@@ -229,7 +229,13 @@ func (c *Client) migrate(current *session) {
 		return
 	}
 	dialStart := time.Now()
-	err := c.migrateConn(current.conn)
+	socket, remote, err := c.newPath()
+	if err == nil {
+		err = current.conn.Migrate(socket, remote)
+		if err != nil {
+			_ = socket.Close()
+		}
+	}
 	if err != nil {
 		c.logger.Error("QUICX migration failed: server=", c.serverAddr, " elapsed=", dialElapsed(dialStart), " error=", err)
 		current.closeWithError(net.ErrClosed)
@@ -238,23 +244,15 @@ func (c *Client) migrate(current *session) {
 	c.logger.Debug("QUICX migrated: server=", c.serverAddr, " elapsed=", dialElapsed(dialStart))
 }
 
-// migrateConn 拨一条新 UDP socket 并把连接换上去；返回错误表示这条路径换不过去。
-func (c *Client) migrateConn(conn *udpx.Conn) error {
+// newPath 拨一条新的 UDP socket 交给连接换路径；返回错误表示这条路径换不过去。
+func (c *Client) newPath() (net.PacketConn, net.Addr, error) {
 	c.migrateAccess.Lock()
 	defer c.migrateAccess.Unlock()
-	if conn.Context().Err() != nil {
-		return net.ErrClosed
-	}
 	udpConn, err := c.dialer.DialContext(c.ctx, "udp", c.serverAddr)
 	if err != nil {
-		return E.Cause(err, "dial transport")
+		return nil, nil, E.Cause(err, "dial transport")
 	}
-	err = conn.Migrate(bindPacketConn(udpConn), udpConn.RemoteAddr())
-	if err != nil {
-		_ = udpConn.Close()
-		return E.Cause(err, "migrate")
-	}
-	return nil
+	return bindPacketConn(udpConn), udpConn.RemoteAddr(), nil
 }
 
 func (c *Client) CloseWithError(err error) error {

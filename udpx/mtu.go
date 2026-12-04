@@ -58,6 +58,16 @@ func sameHost(a, b net.Addr) bool {
 	return a.String() == b.String()
 }
 
+// sameAddr 判断两个对端地址是否完全相同，包括端口。
+func sameAddr(a, b net.Addr) bool {
+	addrA, isUDPA := a.(*net.UDPAddr)
+	addrB, isUDPB := b.(*net.UDPAddr)
+	if isUDPA && isUDPB {
+		return addrA.Port == addrB.Port && addrA.Zone == addrB.Zone && addrA.IP.Equal(addrB.IP)
+	}
+	return a.String() == b.String()
+}
+
 func (c *MTUCache) load(remote net.Addr) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()

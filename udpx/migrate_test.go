@@ -195,12 +195,12 @@ func TestPathFailureMigrates(t *testing.T) {
 	migrated := make(chan struct{}, 1)
 	client := testDial(t, ctx, socket, listenerConn.LocalAddr(), credential, Options{
 		MTU: mtuIPv4,
-		Migrate: func(conn *Conn) error {
+		NewPath: func() (net.PacketConn, net.Addr, error) {
 			select {
 			case migrated <- struct{}{}:
 			default:
 			}
-			return conn.Migrate(udpConn(t), listenerConn.LocalAddr())
+			return udpConn(t), listenerConn.LocalAddr(), nil
 		},
 	})
 	server := testAccept(t, ctx, peers)

@@ -12,11 +12,11 @@ import (
 )
 
 type stepOutcome struct {
-	packets    []udpio.Packet
-	traced     []traceSent
-	generation uint64
-	wait       time.Duration
-	cause      error
+	packets []udpio.Packet
+	traced  []traceSent
+	path    *connPath
+	wait    time.Duration
+	cause   error
 }
 
 // step 一次加锁内完成：定时器、探测规划、打包、算下一次唤醒。
@@ -25,7 +25,7 @@ func (c *Conn) step(now time.Time) stepOutcome {
 	defer c.sendMu.Unlock()
 	s := &c.send
 	var outcome stepOutcome
-	outcome.generation = c.pathGen.Load()
+	outcome.path = c.path.Load()
 	outcome.cause = s.runTimers(now)
 	if outcome.cause == nil {
 		s.batch.reset()
@@ -48,9 +48,8 @@ func (c *Conn) sendLoop() {
 	defer timer.Stop()
 	for {
 		outcome := c.step(time.Now())
-		// 路径变了就丢掉按旧路径打好的批：这些帧已经由 resetPath 放回队列。
-		if len(outcome.packets) > 0 && outcome.generation == c.pathGen.Load() {
-			c.write(outcome.packets, outcome.traced)
+		if len(outcome.packets) > 0 {
+			c.write(outcome.path, outcome.packets, outcome.traced)
 		}
 		if outcome.cause != nil {
 			c.close(outcome.cause, true)
@@ -66,15 +65,21 @@ func (c *Conn) sendLoop() {
 	}
 }
 
-// recoverPath 路径失效时请上层拨一条新路径：换好之后在途的这批包已经重新排队，
+// recoverPath 路径失效时请上层给一条新 socket：换好之后在途的这批包已经重新排队，
 // 继续用同一条连接发送，流与通道都不用断。
 func (c *Conn) recoverPath(cause error) bool {
-	if c.options.Migrate == nil || !isPathFailure(cause) {
-		return false
-	}
 	c.logDebug("path failed: ", cause)
 	c.tracer.record("udpx:path_failed", tracePathFailed{Reason: cause.Error()})
-	return c.options.Migrate(c) == nil
+	socket, remote, err := c.options.NewPath()
+	if err != nil {
+		c.logDebug("no new path: ", err)
+		return false
+	}
+	if err = c.setPath(socket, remote); err != nil {
+		_ = socket.Close()
+		return false
+	}
+	return true
 }
 
 // write 发出本批包。EMSGSIZE 说明路径装不下：丢弃探测候选或下调 MTU，帧放回队列重发；
@@ -83,19 +88,24 @@ func (c *Conn) recoverPath(cause error) bool {
 // 整批写可能只写出一部分，回队只针对失败位置之后的包；已经发出的包不再重复。
 // trace 在这里按 socket 的反馈记账：写出去的才算 packet_sent，其余记丢弃，
 // 否则 qlog 里会出现从未离开本机的包，事后排查会被带偏。
-func (c *Conn) write(packets []udpio.Packet, traced []traceSent) {
+func (c *Conn) write(path *connPath, packets []udpio.Packet, traced []traceSent) {
 	if c.ctx.Err() != nil {
 		return
 	}
-	c.writeMu.Lock()
-	written, err := c.currentIO().WritePackets(packets)
-	c.writeMu.Unlock()
+	c.pathMu.Lock()
+	// 路径变了就丢掉按旧路径打好的批：这些帧已经由 resetPath 放回队列。
+	if c.path.Load() != path {
+		c.pathMu.Unlock()
+		return
+	}
+	written, err := path.io.WritePackets(packets)
+	c.pathMu.Unlock()
 	c.traceBatch(traced, written, err)
 	if err == nil {
 		return
 	}
 	if !isMessageTooLong(err) {
-		if c.options.Migrate != nil && isPathFailure(err) && c.recoverPath(err) {
+		if c.options.NewPath != nil && isPathFailure(err) && c.recoverPath(err) {
 			return
 		}
 		c.close(err, false)
@@ -444,7 +454,7 @@ func (s *sender) packPacket(now time.Time, frames []outFrame, ackEliciting bool)
 // packets 把本批已发出的包交给发送循环。
 func (s *sender) packets() []udpio.Packet {
 	s.batch.packets = s.batch.packets[:0]
-	remote := *s.conn.peerAddr.Load()
+	remote := s.conn.path.Load().remote
 	for _, sent := range s.batch.sent {
 		s.batch.packets = append(s.batch.packets, udpio.Packet{Data: sent.data, Addr: remote})
 	}

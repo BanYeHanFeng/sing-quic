@@ -1,6 +1,7 @@
 package udpx
 
 import (
+	"net"
 	"sync"
 	"time"
 
@@ -113,7 +114,7 @@ type sender struct {
 
 func (s *sender) init(conn *Conn, mtu int) {
 	s.conn = conn
-	s.mtu.init(mtu, conn.options.MTU, conn.RemoteAddr(), s.loadMTU())
+	s.mtu.init(mtu, conn.options.MTU, conn.RemoteAddr(), s.loadMTU(conn.RemoteAddr()))
 	s.batch = newBatch()
 	s.recv = newConnectionReceiveWindow()
 	s.sendLimit = initialConnectionWindow
@@ -124,7 +125,7 @@ func (s *sender) init(conn *Conn, mtu int) {
 
 // resetPath 换路径后重来：在途包重新排队，拥塞窗口、RTT 与 MTU 阶梯都按新路径算。
 // 调用方持有 sendMu，并先更新对端地址，MTU 记忆才能记到新路径上。
-func (s *sender) resetPath() {
+func (s *sender) resetPath(remote net.Addr) {
 	retransmit := make([]outFrame, 0, len(s.inFlight.packets))
 	for _, packet := range s.inFlight.clear() {
 		for index := range packet.frames {
@@ -149,7 +150,7 @@ func (s *sender) resetPath() {
 	s.mtuQueued = false
 	s.probeSize = 0
 	s.mtu = mtuState{}
-	s.mtu.init(initialMTU(s.conn.options.MTU), s.conn.options.MTU, s.conn.RemoteAddr(), s.loadMTU())
+	s.mtu.init(initialMTU(s.conn.options.MTU), s.conn.options.MTU, remote, s.loadMTU(remote))
 	s.rtt = rttEstimator{}
 	s.cc = newCongestionController()
 	s.cc.SetMinRTTProvider(&s.rtt)
@@ -406,17 +407,17 @@ func (s *sender) stepDown() bool {
 }
 
 // loadMTU 取上一条会话给这个对端留下的可用 MTU。
-func (s *sender) loadMTU() int {
+func (s *sender) loadMTU(remote net.Addr) int {
 	if s.conn.options.MTUCache == nil {
 		return 0
 	}
-	return s.conn.options.MTUCache.load(s.conn.RemoteAddr())
+	return s.conn.options.MTUCache.load(remote)
 }
 
 // rememberMTU 只在确证之后记账：探测被确认或 socket 拒收都是硬证据，
 // 探测丢包不下调记忆值，免得一次随机丢包把路径永久锁在小包上。
 func (s *sender) rememberMTU() {
 	if cache := s.conn.options.MTUCache; cache != nil {
-		cache.store(s.conn.RemoteAddr(), s.mtu.size)
+		cache.store(s.conn.path.Load().remote, s.mtu.size)
 	}
 }
