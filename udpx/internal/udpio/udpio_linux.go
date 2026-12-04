@@ -235,8 +235,6 @@ func (c *batchedConn) write(fd uintptr) bool {
 	}
 }
 
-func (c *batchedConn) Offload() (bool, bool) { return c.gso, c.gro }
-
 func addrOf(sockaddr unix.Sockaddr) net.Addr {
 	switch addr := sockaddr.(type) {
 	case *unix.SockaddrInet4:

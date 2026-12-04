@@ -270,7 +270,8 @@ func TestSegmentedSend(t *testing.T) {
 	sender := listenPacket(t)
 	receiver := listenPacket(t)
 	senderConn := New(sender)
-	if gso, _ := senderConn.Offload(); !gso {
+	batched, isBatched := senderConn.(*batchedConn)
+	if !isBatched || !batched.gso {
 		t.Skip("this kernel does not offer UDP_SEGMENT")
 	}
 	receiverAddr, isUDPAddr := receiver.LocalAddr().(*net.UDPAddr)

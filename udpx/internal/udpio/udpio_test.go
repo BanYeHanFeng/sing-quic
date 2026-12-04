@@ -172,17 +172,6 @@ func TestWritePacketsReportsWrittenPrefix(t *testing.T) {
 	}
 }
 
-func TestOffload(t *testing.T) {
-	batched := New(listenPacket(t))
-	gso, gro := batched.Offload()
-	if !gso || !gro {
-		t.Skipf("this kernel offers gso=%v gro=%v", gso, gro)
-	}
-	if gso, gro := New(&wrapper{PacketConn: listenPacket(t)}).Offload(); gso || gro {
-		t.Fatalf("a socket without a file descriptor reported gso=%v gro=%v", gso, gro)
-	}
-}
-
 func makePayloads() [][]byte {
 	payloads := make([][]byte, 0, 7)
 	for index := range 6 {

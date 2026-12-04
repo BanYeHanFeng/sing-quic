@@ -75,7 +75,6 @@ func (s *Stream) insertSegment(segment recvSegment) {
 			continue
 		}
 		segment.data = segment.data[:following.offset-segment.offset]
-		end = following.offset
 		break
 	}
 	if len(segment.data) == 0 {

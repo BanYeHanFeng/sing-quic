@@ -46,8 +46,6 @@ type Conn interface {
 
 	// WritePackets 顺序写出整批包，返回出错前已经写出的包数。
 	WritePackets(packets []Packet) (written int, err error)
-
-	Offload() (gso, gro bool)
 }
 
 func New(conn net.PacketConn) Conn {
@@ -83,8 +81,6 @@ func (c *plainConn) WritePackets(packets []Packet) (int, error) {
 	}
 	return len(packets), nil
 }
-
-func (c *plainConn) Offload() (bool, bool) { return false, false }
 
 func wrapStall(err error) error {
 	if errors.Is(err, os.ErrDeadlineExceeded) {
