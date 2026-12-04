@@ -17,6 +17,8 @@ const (
 	batchRoom = maxSendBatch * maxPacketSize
 )
 
+// sentPacket 是已经打进批里的一个包。只有需要对端确认的包进在途表，也只有它们持有帧：
+// 帧表被取空之后，这个包就只剩包号与统计，谁再遇到它都不会重复回收。
 type sentPacket struct {
 	sentAt       time.Time
 	frames       []outFrame
@@ -24,9 +26,14 @@ type sentPacket struct {
 	data         []byte
 	size         int
 	packetNumber uint64
-	ackEliciting bool
-	mtu          bool
 	sendState    congestion.SendState
+}
+
+// takeFrames 把包里的帧交给调用方。
+func (p *sentPacket) takeFrames() []outFrame {
+	frames := p.frames
+	p.frames = nil
+	return frames
 }
 
 type lostPacket struct {
@@ -96,16 +103,15 @@ func (f *inFlight) lost(now time.Time, largestAcked uint64, lossDelay time.Durat
 	return lost
 }
 
-func (f *inFlight) remove(packet *sentPacket) bool {
+func (f *inFlight) remove(packet *sentPacket) {
 	for index, candidate := range f.packets {
 		if candidate != packet {
 			continue
 		}
 		f.packets = append(f.packets[:index], f.packets[index+1:]...)
 		f.recount()
-		return true
+		return
 	}
-	return false
 }
 
 func (f *inFlight) clear() []*sentPacket {
@@ -146,6 +152,7 @@ func lostTrigger(packet *sentPacket, now time.Time, largestAcked uint64, lossDel
 	return ""
 }
 
+// batch 只在发送循环的两次 step 之间存活：step 里打包，write 里按 socket 的反馈记账。
 type batch struct {
 	buffer  []byte
 	packets []udpio.Packet
@@ -181,71 +188,53 @@ func (s *sender) mtuConfirmed(ack ack) {
 	s.conn.tracer.record("recovery:mtu_updated", traceMTU{MTU: candidate})
 }
 
-func (s *sender) handleAck(ack ack, now time.Time) {
-	if ack.count == 0 {
+func (s *sender) handleAck(acknowledgement ack, now time.Time) {
+	if acknowledgement.count == 0 {
 		return
 	}
-	s.mtuConfirmed(ack)
+	s.mtuConfirmed(acknowledgement)
 	priorInFlight := s.inFlight.bytes
-	acked := s.inFlight.ack(ack.ranges[:ack.count])
+	acked := s.inFlight.ack(acknowledgement.ranges[:acknowledgement.count])
+	ackedInfo := make([]congestion.AckedPacketInfo, 0, len(acked))
 	for _, packet := range acked {
-		releaseFrames(packet.frames)
-		if packet.packetNumber != ack.largest || !packet.ackEliciting {
-			continue
+		if packet.packetNumber == acknowledgement.largest {
+			s.rtt.sample(now.Sub(packet.sentAt), acknowledgement.delay)
 		}
-		s.rtt.sample(now.Sub(packet.sentAt), ack.delay)
+		releaseFrames(packet.takeFrames())
+		ackedInfo = append(ackedInfo, congestion.AckedPacketInfo{
+			SendState:    packet.sendState,
+			TimeSent:     packet.sentAt,
+			AckDelay:     min(acknowledgement.delay, maxAckDelay),
+			BytesAcked:   congestion.ByteCount(packet.size),
+			PacketNumber: congestion.PacketNumber(packet.packetNumber),
+		})
 	}
+	s.conn.smoothedRTT.Store(int64(s.rtt.smoothed))
 	s.probes = 0
 	s.probeSince = time.Time{}
-	lostDelay := lossDelay(s.rtt)
-	lost := s.inFlight.lost(now, ack.largest, lostDelay, ack.count >= maxAckRanges)
-	var retransmit []outFrame
+	lost := s.inFlight.lost(now, acknowledgement.largest, lossDelay(s.rtt), acknowledgement.count >= maxAckRanges)
+	lostInfo := make([]congestion.LostPacketInfo, 0, len(lost))
 	for _, entry := range lost {
 		packet := entry.packet
 		s.conn.tracer.record("recovery:packet_lost", tracePacketLost{
 			Header:  tracePacketHeader{PacketType: "1RTT", PacketNumber: packet.packetNumber},
 			Trigger: entry.trigger,
 		})
-		for index := range packet.frames {
-			frame := packet.frames[index]
-			if retransmittable(frame.payload[0] & frameTypeMask) {
-				frame.kind = frameData
-				retransmit = append(retransmit, frame)
-				continue
+		for _, frame := range packet.takeFrames() {
+			if frameTraitsOf[frame.payload[0]&frameTypeMask].retransmittable {
+				s.retransmit = append(s.retransmit, frame)
+			} else {
+				frame.release()
 			}
-			frame.release()
 		}
+		lostInfo = append(lostInfo, congestion.LostPacketInfo{
+			SendState:    packet.sendState,
+			TimeSent:     packet.sentAt,
+			BytesLost:    congestion.ByteCount(packet.size),
+			PacketNumber: congestion.PacketNumber(packet.packetNumber),
+		})
 	}
-	if len(retransmit) > 0 {
-		s.data = append(retransmit, s.data...)
-	}
-	if len(acked) > 0 || len(lost) > 0 {
-		ackedInfo := make([]congestion.AckedPacketInfo, 0, len(acked))
-		for _, packet := range acked {
-			if !packet.ackEliciting {
-				continue
-			}
-			ackedInfo = append(ackedInfo, congestion.AckedPacketInfo{
-				SendState:    packet.sendState,
-				TimeSent:     packet.sentAt,
-				AckDelay:     min(ack.delay, maxAckDelay),
-				BytesAcked:   congestion.ByteCount(packet.size),
-				PacketNumber: congestion.PacketNumber(packet.packetNumber),
-			})
-		}
-		lostInfo := make([]congestion.LostPacketInfo, 0, len(lost))
-		for _, entry := range lost {
-			packet := entry.packet
-			if !packet.ackEliciting {
-				continue
-			}
-			lostInfo = append(lostInfo, congestion.LostPacketInfo{
-				SendState:    packet.sendState,
-				TimeSent:     packet.sentAt,
-				BytesLost:    congestion.ByteCount(packet.size),
-				PacketNumber: congestion.PacketNumber(packet.packetNumber),
-			})
-		}
+	if len(ackedInfo) > 0 || len(lostInfo) > 0 {
 		s.cc.OnCongestionEvent(priorInFlight, now, ackedInfo, lostInfo)
 		s.recordMetrics()
 	}
@@ -253,7 +242,7 @@ func (s *sender) handleAck(ack ack, now time.Time) {
 
 // recordMetrics 记录一次恢复与拥塞控制的完整快照，没有开启 qlog 时不做任何取数。
 func (s *sender) recordMetrics() {
-	if s.conn.tracer == nil {
+	if !s.conn.tracer.enabled {
 		return
 	}
 	state := s.cc.State()
@@ -278,7 +267,7 @@ func (s *sender) recordMetrics() {
 }
 
 func (s *sender) recordCongestionState(mode string) {
-	if s.conn.tracer == nil || mode == s.ccMode {
+	if !s.conn.tracer.enabled || mode == s.ccMode {
 		return
 	}
 	s.conn.tracer.record("recovery:congestion_state_updated", traceCongestionState{

@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-quic/udpx/internal/udpio"
-
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 )
@@ -68,9 +67,6 @@ func (o Options) withDefaults() Options {
 	if o.IdleTimeout <= 0 {
 		o.IdleTimeout = defaultIdleTimeout
 	}
-	if o.KeepAlivePeriod < 0 {
-		o.KeepAlivePeriod = 0
-	}
 	if o.Logger == nil {
 		o.Logger = logger.NOP()
 	}
@@ -115,11 +111,17 @@ type Conn struct {
 	sendCipher packetCipher
 	recvCipher packetCipher
 
-	ctx        context.Context
-	cancel     context.CancelCauseFunc
-	closeOnce  sync.Once
-	finishDone chan struct{}
-	sendWake   chan struct{}
+	ctx       context.Context
+	cancel    context.CancelCauseFunc
+	closeOnce sync.Once
+	sendWake  chan struct{}
+
+	epoch       time.Time    // 连接建立的时刻，lastHeard 是相对它的偏移
+	lastHeard   atomic.Int64 // 最近一次收到对端包的时刻，发送循环据此算静默期限
+	smoothedRTT atomic.Int64 // 平滑 RTT，接收循环据此算延迟 ACK 的等待
+
+	rxMu sync.Mutex // 接收侧状态：连接级接收额度与 ACK 调度
+	rx   receiver
 
 	openStreams  atomic.Int32 // 供发送循环的空闲判定读取
 	closedByPeer atomic.Bool  // 收到对端 CLOSE 帧时置位，只用于 trace
@@ -156,7 +158,7 @@ func newConn(socket net.PacketConn, io udpio.Conn, result handshakeResult, peer 
 		recvCipher: result.recv,
 		ctx:        ctx,
 		cancel:     cancel,
-		finishDone: make(chan struct{}),
+		epoch:      time.Now(),
 		sendWake:   make(chan struct{}, 1),
 		streams:    make(map[uint32]*Stream),
 		outbound: outboundStreamGate{
@@ -167,6 +169,7 @@ func newConn(socket net.PacketConn, io udpio.Conn, result handshakeResult, peer 
 			limit:   initialStreams,
 			skipped: make(map[uint32]struct{}),
 		},
+		rx:        receiver{window: newConnectionReceiveWindow()},
 		defragger: newDatagramDefragger(trace),
 	}
 	c.path.Store(&connPath{socket: socket, io: io, remote: peer})
@@ -176,7 +179,7 @@ func newConn(socket net.PacketConn, io udpio.Conn, result handshakeResult, peer 
 	if initiator {
 		role = "client"
 	}
-	c.tracer.record("udpx:connection_started", traceConnectionStarted{
+	c.tracer.record("transport:connection_started", traceConnectionStarted{
 		Role:        role,
 		LocalID:     c.localID.String(),
 		PeerID:      c.peerID.String(),
@@ -186,18 +189,24 @@ func newConn(socket net.PacketConn, io udpio.Conn, result handshakeResult, peer 
 		IdleTimeout: traceMillis(options.IdleTimeout),
 		KeepAlive:   traceMillis(options.KeepAlivePeriod),
 	})
-	fields := []any{"connection up local=", c.logTag,
-		" client=", initiator, " remote=", peer, " mtu=", mtu}
-	if trace != nil {
-		fields = append(fields, " trace=", trace.path)
-	}
-	c.logDebug(fields...)
+	c.logDebug("connection up local=", c.logTag,
+		" client=", initiator, " remote=", peer, " mtu=", mtu, " trace=", trace.path)
 	return c
 }
 
-// Trace 记录一条自定义 qlog 事件，未开启 trace 时为空操作。
+// Trace 记录一条自定义 qlog 事件；热路径上先问 Tracing，避免白算一遍事件内容。
 func (c *Conn) Trace(name string, data any) {
 	c.tracer.record(name, data)
+}
+
+// Tracing 报告这条连接是否在写 qlog。
+func (c *Conn) Tracing() bool {
+	return c.tracer.enabled
+}
+
+// heardAt 是最近一次收到对端包的时刻。
+func (c *Conn) heardAt() time.Time {
+	return c.epoch.Add(time.Duration(c.lastHeard.Load()))
 }
 
 func (c *Conn) logDebug(args ...any) {
@@ -264,7 +273,6 @@ func (c *Conn) close(cause error, notifyPeer bool) {
 			c.onClose()
 		}
 		c.tracer.close()
-		close(c.finishDone)
 	})
 	if first && c.handler != nil {
 		c.handler.OnClose(c, cause)
@@ -323,9 +331,8 @@ func Dial(ctx context.Context, socket net.PacketConn, remote net.Addr, credentia
 		return nil, err
 	}
 	trace := newTracer(options.Trace.Dir, "client", handshake.connID, options.Trace.Capacity, options.Logger)
-	result, err := exchangeHello(ctx, socket, remote, handshake, trace)
+	result, err := exchangeHello(ctx, socket, remote, handshake)
 	if err != nil {
-		trace.record("udpx:handshake_failed", traceHello{Reason: err.Error()})
 		trace.record("transport:connection_closed", traceConnectionClosed{
 			Initiator: "local",
 			Trigger:   "handshake_failed",
@@ -395,18 +402,15 @@ func (c *Conn) setPath(socket net.PacketConn, remote net.Addr) error {
 	return nil
 }
 
-func exchangeHello(ctx context.Context, socket net.PacketConn, remote net.Addr, handshake *clientHandshake, trace *tracer) (handshakeResult, error) {
+func exchangeHello(ctx context.Context, socket net.PacketConn, remote net.Addr, handshake *clientHandshake) (handshakeResult, error) {
 	buffer := make([]byte, maxPacketSize)
 	hello := handshake.hello()
-	attempt := 0
 	for {
-		attempt++
 		sentAt := time.Now()
 		_, err := socket.WriteTo(hello, remote)
 		if err != nil {
 			return handshakeResult{}, E.Cause(err, "write hello")
 		}
-		trace.record("udpx:hello_sent", traceHello{Attempt: attempt, Length: len(hello)})
 		deadline := sentAt.Add(helloRetransmitInterval)
 		if contextDeadline, loaded := ctx.Deadline(); loaded && contextDeadline.Before(deadline) {
 			deadline = contextDeadline
@@ -435,11 +439,10 @@ func exchangeHello(ctx context.Context, socket net.PacketConn, remote net.Addr, 
 			if parseErr != nil || packetHeader.Type != packetTypeHandshake {
 				continue
 			}
-			result, handleErr := handshake.handleResponse(buffer[:n])
+			result, handleErr := handshake.handleResponse(buffer[:n], packetHeader)
 			if handleErr != nil {
 				continue
 			}
-			trace.record("udpx:hello_received", traceHello{Attempt: attempt, Elapsed: traceMillis(time.Since(sentAt))})
 			err = socket.SetReadDeadline(time.Time{})
 			if err != nil {
 				return handshakeResult{}, E.Cause(err, "clear read deadline")
@@ -470,7 +473,10 @@ func (c *Conn) recvLoop() {
 			continue
 		}
 		packet.ForEach(func(datagram []byte) {
-			_ = c.handlePacket(datagram, packet.Addr)
+			packetHeader, parseErr := parseHeader(datagram)
+			if parseErr == nil {
+				_ = c.handlePacket(datagram, packetHeader, packet.Addr)
+			}
 		})
 	}
 }

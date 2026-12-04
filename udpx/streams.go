@@ -2,7 +2,6 @@ package udpx
 
 import (
 	"context"
-	"encoding/binary"
 
 	E "github.com/sagernet/sing/common/exceptions"
 )
@@ -34,7 +33,6 @@ func (c *Conn) OpenStream(ctx context.Context) (*Stream, error) {
 			c.streams[id] = stream
 			c.streamsMu.Unlock()
 			c.openStreams.Add(1)
-			c.tracer.record("udpx:stream_opened", traceStream{StreamID: id, Initiator: "local"})
 			c.queueFrame(newStreamFrame(stream, 0, false, nil))
 			return stream, nil
 		}
@@ -75,7 +73,6 @@ func (c *Conn) removeStream(id uint32) bool {
 	c.streamsMu.Unlock()
 	if loaded {
 		c.openStreams.Add(-1)
-		c.tracer.record("udpx:stream_removed", traceStream{StreamID: id})
 	}
 	if grant {
 		c.queueControl(appendMaxStreamsFrame(nil, limit))
@@ -108,7 +105,6 @@ func (c *Conn) acceptOpenedStream(id uint32) (*Stream, error) {
 	c.streams[id] = stream
 	c.streamsMu.Unlock()
 	c.openStreams.Add(1)
-	c.tracer.record("udpx:stream_opened", traceStream{StreamID: id, Initiator: "remote"})
 	go c.handler.OnStream(c, stream)
 	return stream, nil
 }
@@ -126,23 +122,6 @@ func (c *Conn) releaseSkippedStream(id uint32) {
 	c.queueControl(appendMaxStreamsFrame(nil, limit))
 }
 
-func (c *Conn) handleMaxStreams(body []byte) error {
-	if len(body) < 4 {
-		return errShortFrame
-	}
-	limit := binary.BigEndian.Uint32(body)
-	c.streamsMu.Lock()
-	if limit <= c.outbound.credit {
-		c.streamsMu.Unlock()
-		return nil
-	}
-	c.outbound.credit = limit
-	close(c.outbound.creditWait)
-	c.outbound.creditWait = make(chan struct{})
-	c.streamsMu.Unlock()
-	return nil
-}
-
 func (c *Conn) notifyStreams() {
 	c.streamsMu.Lock()
 	streams := make([]*Stream, 0, len(c.streams))
@@ -153,62 +132,4 @@ func (c *Conn) notifyStreams() {
 	for _, stream := range streams {
 		stream.signalSend()
 	}
-}
-
-func (c *Conn) handleStreamFrame(frameType byte, body []byte) error {
-	if len(body) < 12 {
-		return errShortFrame
-	}
-	data := parseStreamFrame(frameType, body)
-	stream := c.stream(data.streamID)
-	if stream == nil {
-		if c.initiator {
-			// 流只由拨号方打开：表里没有说明它已经关闭，丢弃数据并归还连接级额度。
-			c.dataDropped(len(data.data))
-			return nil
-		}
-		var err error
-		stream, err = c.acceptOpenedStream(data.streamID)
-		if err != nil {
-			return err
-		}
-		if stream == nil {
-			c.dataDropped(len(data.data))
-			return nil
-		}
-	}
-	received, err := stream.push(data.offset, data.data, data.fin)
-	if err != nil {
-		return err
-	}
-	return c.dataReceived(received)
-}
-
-func (c *Conn) handleResetStream(body []byte) error {
-	if len(body) < 13 {
-		return errShortFrame
-	}
-	reset := parseResetStream(body)
-	stream := c.stream(reset.streamID)
-	if stream == nil {
-		c.releaseSkippedStream(reset.streamID)
-		return nil
-	}
-	stream.resetFromPeer(reset.finalOffset)
-	c.removeStream(reset.streamID)
-	return nil
-}
-
-func (c *Conn) handleMaxStreamData(body []byte) error {
-	if len(body) < 12 {
-		return errShortFrame
-	}
-	streamID := binary.BigEndian.Uint32(body)
-	limit := binary.BigEndian.Uint64(body[4:])
-	stream := c.stream(streamID)
-	if stream == nil {
-		return nil
-	}
-	stream.giveSendCredit(limit)
-	return nil
 }

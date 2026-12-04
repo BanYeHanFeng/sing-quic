@@ -9,9 +9,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/sagernet/sing/common/pipe"
-
 	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/common/pipe"
 )
 
 var ErrStreamReset error = streamResetError{}
@@ -144,7 +143,7 @@ func (s *Stream) writeSome(p []byte) (int, error) {
 	c.send.sendUsed += uint64(length)
 	offset := s.sendOffset
 	s.sendOffset += uint64(length)
-	c.send.queueData(newStreamFrame(s, offset, false, p[:length]))
+	c.send.queue(newStreamFrame(s, offset, false, p[:length]))
 	c.sendMu.Unlock()
 	c.wake()
 	return length, nil
@@ -171,7 +170,7 @@ func (s *Stream) CloseWrite() error {
 		return nil
 	}
 	s.closeWrite = true
-	c.send.queueData(newStreamFrame(s, s.sendOffset, true, nil))
+	c.send.queue(newStreamFrame(s, s.sendOffset, true, nil))
 	c.sendMu.Unlock()
 	c.wake()
 	s.endIfDone()
@@ -188,7 +187,7 @@ func (s *Stream) Close() error {
 	s.reset = true
 	if !s.closeWrite {
 		s.closeWrite = true
-		c.send.queueData(newStreamFrame(s, s.sendOffset, true, nil))
+		c.send.queue(newStreamFrame(s, s.sendOffset, true, nil))
 	}
 	offset := s.sendOffset
 	c.sendMu.Unlock()
@@ -197,7 +196,6 @@ func (s *Stream) Close() error {
 	readSideEnded := (s.finReceived && s.recv.read >= s.finOffset) || s.resetReceived
 	s.recvMu.Unlock()
 	if !readSideEnded {
-		c.tracer.record("udpx:stream_reset", traceStream{StreamID: s.id, Initiator: "local", FinalSize: offset})
 		c.queueControl(appendResetStreamFrame(nil, s.id, offset))
 	}
 	s.end(net.ErrClosed)
@@ -311,7 +309,6 @@ func (s *Stream) push(offset uint64, data []byte, fin bool) (int, error) {
 }
 
 func (s *Stream) resetFromPeer(finalOffset uint64) {
-	s.conn.tracer.record("udpx:stream_reset", traceStream{StreamID: s.id, Initiator: "remote", FinalSize: finalOffset})
 	s.recvMu.Lock()
 	dropped := s.truncate(finalOffset)
 	s.resetReceived = true

@@ -9,7 +9,8 @@ import (
 func decodeFrames(payload []byte) ([]struct {
 	Type byte
 	Body []byte
-}, error) {
+}, error,
+) {
 	var frames []struct {
 		Type byte
 		Body []byte
@@ -182,12 +183,9 @@ func TestSealOpen(t *testing.T) {
 	packet = append(packet, make([]byte, tagLen)...)
 	cipher.seal(packet, headerLen, h.PacketNumber)
 
-	opened, decrypted, err := cipher.open(packet)
+	decrypted, err := cipher.open(packet, h)
 	if err != nil {
 		t.Fatal(err)
-	}
-	if opened != h {
-		t.Fatal("the header changed")
 	}
 	if !bytes.Equal(decrypted, payload) {
 		t.Fatal("the payload changed")
@@ -209,18 +207,18 @@ func TestOpenTampered(t *testing.T) {
 
 	tampered := bytes.Clone(packet)
 	tampered[headerLen] ^= 0xff
-	if _, _, openErr := cipher.open(tampered); openErr == nil {
+	if _, openErr := cipher.open(tampered, h); openErr == nil {
 		t.Fatal("a tampered payload opened")
 	}
 	truncated := packet[:headerLen+tagLen-1]
-	if _, _, openErr := cipher.open(truncated); openErr == nil {
+	if _, openErr := cipher.open(truncated, h); openErr == nil {
 		t.Fatal("a truncated packet opened")
 	}
 	other, err := newPacketCipher(bytes.Repeat([]byte{1}, keyLen))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, openErr := other.open(packet); openErr == nil {
+	if _, openErr := other.open(packet, h); openErr == nil {
 		t.Fatal("a packet opened with another key")
 	}
 }
