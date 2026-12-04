@@ -12,9 +12,21 @@ import (
 	"github.com/sagernet/quic-go"
 	"github.com/sagernet/quic-go/http3"
 	"github.com/sagernet/sing/common"
+	E "github.com/sagernet/sing/common/exceptions"
 	N "github.com/sagernet/sing/common/network"
 	aTLS "github.com/sagernet/sing/common/tls"
 )
+
+const maxConnectionIDLength = 20
+
+type DialOptions struct {
+	Early              bool
+	ConnectionIDLength int
+}
+
+type DialOptionsConfig interface {
+	DialWithOptions(ctx context.Context, conn net.Conn, config *quic.Config, codec quic.PacketCodec, options DialOptions) (*quic.Conn, error)
+}
 
 type QUICOptions struct {
 	DisableGSO              bool
@@ -277,24 +289,43 @@ func quicConfigWithHandshakeTimeout(quicConfig *quic.Config, handshakeTimeout ti
 	if quicConfig.HandshakeIdleTimeout != 0 {
 		return quicConfig
 	}
+	quicConfig = quicConfig.Clone()
 	quicConfig.HandshakeIdleTimeout = handshakeTimeout
 	return quicConfig
 }
 
+func validateDialOptions(quicConfig *quic.Config, options DialOptions) error {
+	if options.ConnectionIDLength < 0 || options.ConnectionIDLength > maxConnectionIDLength {
+		return E.New("invalid QUIC connection ID length: ", options.ConnectionIDLength)
+	}
+	if options.ConnectionIDLength > 0 && quicConfig != nil && quicConfig.ChromeParrot {
+		return E.New("QUIC connection ID length conflicts with ChromeParrot")
+	}
+	return nil
+}
+
 func DialTransport(ctx context.Context, conn net.PacketConn, remoteAddr net.Addr, tlsConfig *tls.Config, quicConfig *quic.Config, codec quic.PacketCodec, early bool) (*quic.Conn, error) {
+	return DialTransportWithOptions(ctx, conn, remoteAddr, tlsConfig, quicConfig, codec, DialOptions{Early: early})
+}
+
+func DialTransportWithOptions(ctx context.Context, conn net.PacketConn, remoteAddr net.Addr, tlsConfig *tls.Config, quicConfig *quic.Config, codec quic.PacketCodec, options DialOptions) (*quic.Conn, error) {
+	if err := validateDialOptions(quicConfig, options); err != nil {
+		return nil, err
+	}
 	transport := &quic.Transport{
-		Conn:        conn,
-		PacketCodec: codec,
+		Conn:               conn,
+		PacketCodec:        codec,
+		ConnectionIDLength: options.ConnectionIDLength,
 	}
 	transport.SetSingleUse(true)
-	if quicConfig != nil && quicConfig.ChromeParrot {
+	if options.ConnectionIDLength == 0 && quicConfig != nil && quicConfig.ChromeParrot {
 		transport.ConnectionIDGenerator = quic.ZeroLengthConnectionIDGenerator{}
 	}
 	var (
 		quicConn *quic.Conn
 		err      error
 	)
-	if early {
+	if options.Early {
 		quicConn, err = transport.DialEarly(ctx, remoteAddr, tlsConfig, quicConfig)
 	} else {
 		quicConn, err = transport.Dial(ctx, remoteAddr, tlsConfig, quicConfig)
@@ -307,34 +338,45 @@ func DialTransport(ctx context.Context, conn net.PacketConn, remoteAddr net.Addr
 }
 
 func Dial(ctx context.Context, conn net.Conn, config aTLS.Config, quicConfig *quic.Config, codec quic.PacketCodec) (*quic.Conn, error) {
-	quicConfig = ConfigWithGSO(quicConfig, conn)
-	conn = withSyscallConn(conn)
-	quicConfig = quicConfigWithHandshakeTimeout(quicConfig, config.HandshakeTimeout())
-	if quicTLSConfig, isQUICConfig := config.(Config); isQUICConfig {
-		quicConn, err := quicTLSConfig.Dial(ctx, conn, quicConfig, codec)
-		return quicConn, WrapError(err)
-	}
-	tlsConfig, err := config.STDConfig()
-	if err != nil {
-		return nil, err
-	}
-	quicConn, err := DialTransport(ctx, quic.WrapConnected(conn), conn.RemoteAddr(), tlsConfig, quicConfig, codec, false)
-	return quicConn, WrapError(err)
+	return DialWithOptions(ctx, conn, config, quicConfig, codec, DialOptions{})
 }
 
 func DialEarly(ctx context.Context, conn net.Conn, config aTLS.Config, quicConfig *quic.Config, codec quic.PacketCodec) (*quic.Conn, error) {
+	return DialWithOptions(ctx, conn, config, quicConfig, codec, DialOptions{Early: true})
+}
+
+func DialWithOptions(ctx context.Context, conn net.Conn, config aTLS.Config, quicConfig *quic.Config, codec quic.PacketCodec, options DialOptions) (*quic.Conn, error) {
+	if err := validateDialOptions(quicConfig, options); err != nil {
+		return nil, err
+	}
 	quicConfig = ConfigWithGSO(quicConfig, conn)
 	conn = withSyscallConn(conn)
 	quicConfig = quicConfigWithHandshakeTimeout(quicConfig, config.HandshakeTimeout())
-	if quicTLSConfig, isQUICConfig := config.(Config); isQUICConfig {
-		quicConn, err := quicTLSConfig.DialEarly(ctx, conn, quicConfig, codec)
+	if options.ConnectionIDLength > 0 {
+		if optionsConfig, ok := config.(DialOptionsConfig); ok {
+			quicConn, err := optionsConfig.DialWithOptions(ctx, conn, quicConfig, codec, options)
+			return quicConn, WrapError(err)
+		}
+		if _, isQUICConfig := config.(Config); isQUICConfig {
+			return nil, E.New("TLS config does not support QUIC dial options")
+		}
+	} else if quicTLSConfig, isQUICConfig := config.(Config); isQUICConfig {
+		var (
+			quicConn *quic.Conn
+			err      error
+		)
+		if options.Early {
+			quicConn, err = quicTLSConfig.DialEarly(ctx, conn, quicConfig, codec)
+		} else {
+			quicConn, err = quicTLSConfig.Dial(ctx, conn, quicConfig, codec)
+		}
 		return quicConn, WrapError(err)
 	}
 	tlsConfig, err := config.STDConfig()
 	if err != nil {
 		return nil, err
 	}
-	quicConn, err := DialTransport(ctx, quic.WrapConnected(conn), conn.RemoteAddr(), tlsConfig, quicConfig, codec, true)
+	quicConn, err := DialTransportWithOptions(ctx, quic.WrapConnected(conn), conn.RemoteAddr(), tlsConfig, quicConfig, codec, options)
 	return quicConn, WrapError(err)
 }
 
