@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	E "github.com/sagernet/sing/common/exceptions"
@@ -25,7 +26,7 @@ func (streamResetError) Is(target error) bool {
 	return target == net.ErrClosed
 }
 
-// Stream 的发送侧字段 reset、sendOffset、sendUsed、sendLimit、closeWrite 由 conn.sendMu 保护，
+// Stream 的发送侧字段 reset、sendOffset、sendUsed、closeWrite 由 conn.sendMu 保护，
 // 接收侧字段由 recvMu 保护。
 type Stream struct {
 	conn *Conn
@@ -33,10 +34,11 @@ type Stream struct {
 
 	reset         bool // 本端已 Close
 	sendOffset    uint64
-	sendLimit     uint64
 	sendUsed      uint64
 	closeWrite    bool
 	writeDeadline pipe.Deadline
+
+	sendLimit atomic.Uint64 // 对端给的流级发送额度，收包循环直接抬高它
 
 	recvMu        sync.Mutex
 	segments      []recvSegment
@@ -56,10 +58,9 @@ type Stream struct {
 }
 
 func newStream(conn *Conn, id uint32) *Stream {
-	return &Stream{
+	stream := &Stream{
 		conn:          conn,
 		id:            id,
-		sendLimit:     initialStreamWindow,
 		recv:          newStreamReceiveWindow(),
 		writeDeadline: pipe.MakeDeadline(),
 		readDeadline:  pipe.MakeDeadline(),
@@ -67,6 +68,8 @@ func newStream(conn *Conn, id uint32) *Stream {
 		sendNotify:    make(chan struct{}, 1),
 		recvNotify:    make(chan struct{}, 1),
 	}
+	stream.sendLimit.Store(initialStreamWindow)
+	return stream
 }
 
 func (s *Stream) ID() uint32 {
@@ -129,10 +132,10 @@ func (s *Stream) writeSome(p []byte) (int, error) {
 		return 0, net.ErrClosed
 	}
 	length := min(len(p), c.send.payloadSize()-streamHeaderLen)
-	if available := s.sendLimit - s.sendUsed; available < uint64(length) {
+	if available := s.sendLimit.Load() - s.sendUsed; available < uint64(length) {
 		length = int(available)
 	}
-	if available := c.send.sendLimit - c.send.sendUsed; available < uint64(length) {
+	if available := c.sendLimit.Load() - c.send.sendUsed; available < uint64(length) {
 		length = int(available)
 	}
 	if length == 0 {
@@ -356,15 +359,9 @@ func (s *Stream) signalRecv() {
 }
 
 func (s *Stream) giveSendCredit(limit uint64) {
-	c := s.conn
-	c.sendMu.Lock()
-	if limit <= s.sendLimit {
-		c.sendMu.Unlock()
-		return
+	if raiseLimit(&s.sendLimit, limit) {
+		s.signalSend()
 	}
-	s.sendLimit = limit
-	c.sendMu.Unlock()
-	s.signalSend()
 }
 
 var (

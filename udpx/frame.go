@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"net"
+	"time"
 
 	E "github.com/sagernet/sing/common/exceptions"
 
@@ -155,21 +156,25 @@ const (
 	datagramHeaderLen = frameHeaderLen + 2 + 1 + 1
 )
 
-// frameTraits 是一帧在传输里的待遇：要不要对端确认，丢了要不要重传。
-// 未知帧类型两项都是假。
-type frameTraits struct {
+// frameSpec 是一帧的全部规格：收包时由谁处理，传输里要不要对端确认、丢了要不要重传。
+// 没有处理函数的帧类型是未知帧，两项传输待遇也都是假。
+type frameSpec struct {
+	handle          func(*Conn, byte, []byte, time.Time) error
 	ackEliciting    bool
 	retransmittable bool
 }
 
-var frameTraitsOf = [frameTypeMask + 1]frameTraits{
-	frameTypePing:          {ackEliciting: true},
-	frameTypeStream:        {ackEliciting: true, retransmittable: true},
-	frameTypeMaxData:       {ackEliciting: true, retransmittable: true},
-	frameTypeMaxStreamData: {ackEliciting: true, retransmittable: true},
-	frameTypeResetStream:   {ackEliciting: true, retransmittable: true},
-	frameTypeDatagram:      {ackEliciting: true},
-	frameTypeMaxStreams:    {ackEliciting: true, retransmittable: true},
+var frameSpecs = [frameTypeMask + 1]frameSpec{
+	frameTypePadding:       {handle: (*Conn).ignoreFrame},
+	frameTypePing:          {handle: (*Conn).ignoreFrame, ackEliciting: true},
+	frameTypeClose:         {handle: (*Conn).handleClose},
+	frameTypeAck:           {handle: (*Conn).handleAck},
+	frameTypeStream:        {handle: (*Conn).handleStreamFrame, ackEliciting: true, retransmittable: true},
+	frameTypeMaxData:       {handle: (*Conn).handleMaxData, ackEliciting: true, retransmittable: true},
+	frameTypeMaxStreamData: {handle: (*Conn).handleMaxStreamData, ackEliciting: true, retransmittable: true},
+	frameTypeResetStream:   {handle: (*Conn).handleResetStream, ackEliciting: true, retransmittable: true},
+	frameTypeDatagram:      {handle: (*Conn).handleDatagram, ackEliciting: true},
+	frameTypeMaxStreams:    {handle: (*Conn).handleMaxStreams, ackEliciting: true, retransmittable: true},
 }
 
 func appendPingFrame(dst []byte) []byte {

@@ -126,6 +126,8 @@ type Conn struct {
 	openStreams  atomic.Int32 // 供发送循环的空闲判定读取
 	closedByPeer atomic.Bool  // 收到对端 CLOSE 帧时置位，只用于 trace
 
+	sendLimit atomic.Uint64 // 对端给的连接级发送额度，收包循环直接抬高它
+
 	sendMu sync.Mutex
 	send   sender
 
@@ -173,6 +175,7 @@ func newConn(socket net.PacketConn, io udpio.Conn, result handshakeResult, peer 
 		defragger: newDatagramDefragger(trace),
 	}
 	c.path.Store(&connPath{socket: socket, io: io, remote: peer})
+	c.sendLimit.Store(initialConnectionWindow)
 	mtu := initialMTU(options.MTU)
 	c.send.init(c, mtu)
 	role := "server"

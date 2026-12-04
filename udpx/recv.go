@@ -6,27 +6,17 @@ import (
 	"time"
 )
 
-// frameHandlers 按帧类型分派收包处理；没有处理函数的就是未知帧。
-// 帧的传输特征在 frame.go 的 frameTraitsOf 里，两张表都只按帧类型索引。
-var frameHandlers = [frameTypeMask + 1]func(*Conn, byte, []byte, time.Time) error{
-	frameTypePadding:       (*Conn).ignoreFrame,
-	frameTypePing:          (*Conn).ignoreFrame,
-	frameTypeClose:         (*Conn).handleClose,
-	frameTypeAck:           (*Conn).handleAck,
-	frameTypeStream:        (*Conn).handleStreamFrame,
-	frameTypeMaxData:       (*Conn).handleMaxData,
-	frameTypeMaxStreamData: (*Conn).handleMaxStreamData,
-	frameTypeResetStream:   (*Conn).handleResetStream,
-	frameTypeDatagram:      (*Conn).handleDatagram,
-	frameTypeMaxStreams:    (*Conn).handleMaxStreams,
-}
-
-// receiver 是接收侧的全部状态：连接级接收额度与 ACK 调度。
-// 收包循环、读侧归还额度与发送循环取 ACK 都在 conn.rxMu 下访问它，发送锁不参与。
+// receiver 是接收侧的全部状态：连接级接收额度、ACK 调度与对端最近发来的 ACK。
+// 收包循环、读侧归还额度与发送循环取用都在 conn.rxMu 下访问它，发送锁不参与。
 type receiver struct {
 	window receiveWindow
 	ack    ackScheduler
 	ackAt  time.Time // 下一次该发 ACK 的时刻，零值表示没有待发的 ACK
+
+	// 对端的 ACK 只留 largest 最大的一个：后一帧的区间总是包含前一帧仍在有效期内的区间，
+	// 交给发送循环处理时旧的被覆盖也不影响丢包判定，乱序到达的旧帧不会盖掉新的。
+	peerAck    ack
+	hasPeerAck bool
 }
 
 // rxPacket 记下一个收到的包：刷新对端静默计时，按需安排 ACK 并唤醒发送循环。
@@ -43,6 +33,17 @@ func (c *Conn) rxPacket(packetNumber uint64, ackEliciting bool, now time.Time) {
 	}
 	c.rxMu.Unlock()
 	c.wake()
+}
+
+// takePeerAck 取走对端最近发来的 ACK，交给发送循环在发送锁下处理。
+func (c *Conn) takePeerAck() (ack, bool) {
+	c.rxMu.Lock()
+	defer c.rxMu.Unlock()
+	if !c.rx.hasPeerAck {
+		return ack{}, false
+	}
+	c.rx.hasPeerAck = false
+	return c.rx.peerAck, true
 }
 
 // takeAck 在 ACK 到期时把它打成一个帧，nil 表示现在不用发。
@@ -129,16 +130,16 @@ func (c *Conn) handlePayload(packetNumber uint64, payload []byte, packetSize int
 		frame := payload[:frameHeaderLen+length]
 		body := frame[frameHeaderLen:]
 		payload = payload[frameHeaderLen+length:]
-		handle := frameHandlers[frameType&frameTypeMask]
-		if handle == nil {
+		spec := &frameSpecs[frameType&frameTypeMask]
+		if spec.handle == nil {
 			c.recordPacketReceived(packetNumber, packetSize, frames)
 			return errUnknownFrame
 		}
 		if c.tracer.enabled {
 			frames = append(frames, traceFrameOf(frame))
 		}
-		ackEliciting = ackEliciting || frameTraitsOf[frameType&frameTypeMask].ackEliciting
-		err := handle(c, frameType, body, now)
+		ackEliciting = ackEliciting || spec.ackEliciting
+		err := spec.handle(c, frameType, body, now)
 		if err != nil || c.ctx.Err() != nil {
 			c.recordPacketReceived(packetNumber, packetSize, frames)
 			return err
@@ -161,14 +162,17 @@ func (c *Conn) handleClose(_ byte, body []byte, _ time.Time) error {
 	return nil
 }
 
-func (c *Conn) handleAck(_ byte, body []byte, now time.Time) error {
+// handleAck 把对端的 ACK 交给发送循环：收包循环只解析并存下，发送侧的账由发送锁的所有者去算。
+func (c *Conn) handleAck(_ byte, body []byte, _ time.Time) error {
 	acknowledgement, err := parseAckFrame(body)
 	if err != nil {
 		return err
 	}
-	c.sendMu.Lock()
-	c.send.handleAck(acknowledgement, now)
-	c.sendMu.Unlock()
+	c.rxMu.Lock()
+	if !c.rx.hasPeerAck || acknowledgement.largest >= c.rx.peerAck.largest {
+		c.rx.peerAck, c.rx.hasPeerAck = acknowledgement, true
+	}
+	c.rxMu.Unlock()
 	c.wake()
 	return nil
 }
@@ -177,14 +181,7 @@ func (c *Conn) handleMaxData(_ byte, body []byte, _ time.Time) error {
 	if len(body) < 8 {
 		return errShortFrame
 	}
-	limit := binary.BigEndian.Uint64(body)
-	c.sendMu.Lock()
-	moved := c.send.sendLimit < limit
-	if moved {
-		c.send.sendLimit = limit
-	}
-	c.sendMu.Unlock()
-	if moved {
+	if raiseLimit(&c.sendLimit, binary.BigEndian.Uint64(body)) {
 		c.notifyStreams()
 	}
 	return nil
