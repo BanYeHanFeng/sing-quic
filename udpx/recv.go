@@ -262,7 +262,7 @@ func (c *Conn) handleResetStream(_ byte, body []byte, _ time.Time) error {
 }
 
 func (c *Conn) handleDatagram(_ byte, body []byte, _ time.Time) error {
-	if len(body) < 4 {
+	if len(body) < 6 {
 		return errShortFrame
 	}
 	data := parseDatagram(body)

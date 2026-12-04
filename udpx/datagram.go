@@ -17,8 +17,6 @@ const (
 	datagramReassemblyAge = 4 * time.Second
 )
 
-type datagramKey uint16
-
 type datagramReassembly struct {
 	parts  [][]byte
 	added  time.Time
@@ -27,14 +25,14 @@ type datagramReassembly struct {
 }
 
 type datagramDefragger struct {
-	entries map[datagramKey]*datagramReassembly
-	order   []datagramKey
+	entries map[uint32]*datagramReassembly
+	order   []uint32
 	bytes   int
 	trace   *tracer
 }
 
 func newDatagramDefragger(trace *tracer) datagramDefragger {
-	return datagramDefragger{entries: make(map[datagramKey]*datagramReassembly), trace: trace}
+	return datagramDefragger{entries: make(map[uint32]*datagramReassembly), trace: trace}
 }
 
 func (d *datagramDefragger) feed(data datagramData, now time.Time) ([]byte, bool, error) {
@@ -45,7 +43,7 @@ func (d *datagramDefragger) feed(data datagramData, now time.Time) ([]byte, bool
 		return append(make([]byte, 0, len(data.data)), data.data...), true, nil
 	}
 	d.expire(now)
-	key := datagramKey(data.message)
+	key := data.message
 	reassembly, loaded := d.entries[key]
 	if !loaded || len(reassembly.parts) != int(data.total) {
 		if loaded {
@@ -89,7 +87,7 @@ func (d *datagramDefragger) expire(now time.Time) {
 	for key, reassembly := range d.entries {
 		if now.Sub(reassembly.added) >= datagramReassemblyAge {
 			d.remove(key)
-			d.trace.record("udpx:datagram_dropped", traceDatagramDrop{Message: uint16(key), Reason: "reassembly_timeout"})
+			d.trace.record("udpx:datagram_dropped", traceDatagramDrop{Message: key, Reason: "reassembly_timeout"})
 		}
 	}
 }
@@ -100,14 +98,14 @@ func (d *datagramDefragger) evictOldest() bool {
 		d.order = d.order[1:]
 		if _, loaded := d.entries[key]; loaded {
 			d.remove(key)
-			d.trace.record("udpx:datagram_dropped", traceDatagramDrop{Message: uint16(key), Reason: "reassembly_limit"})
+			d.trace.record("udpx:datagram_dropped", traceDatagramDrop{Message: key, Reason: "reassembly_limit"})
 			return true
 		}
 	}
 	return false
 }
 
-func (d *datagramDefragger) remove(key datagramKey) {
+func (d *datagramDefragger) remove(key uint32) {
 	reassembly, loaded := d.entries[key]
 	if !loaded {
 		return
@@ -119,7 +117,7 @@ func (d *datagramDefragger) remove(key datagramKey) {
 // datagramMessage 是排队中的整条数据报：分片长度在第一次打包时按当时的 payloadSize 定下，
 // 之后 payloadSize 变了就从头重新分片。
 type datagramMessage struct {
-	id     uint16
+	id     uint32
 	data   []byte
 	next   uint8
 	total  uint8

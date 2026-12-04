@@ -133,7 +133,7 @@ func FuzzFrame(f *testing.F) {
 				}
 				_ = parseResetStream(frame.Body)
 			case frameTypeDatagram:
-				if len(frame.Body) < 4 {
+				if len(frame.Body) < 6 {
 					continue
 				}
 				_ = parseDatagram(frame.Body)
