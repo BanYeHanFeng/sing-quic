@@ -74,13 +74,20 @@ func (c *MTUCache) store(remote net.Addr, mtu int) {
 	c.mu.Unlock()
 }
 
+func initialMTU(configured int) int {
+	if configured <= 0 {
+		return mtuMin
+	}
+	return max(mtuMin, min(configured, maxPacketSize))
+}
+
 // mtuState 的字段只在 sendMu 下访问。
 type mtuState struct {
 	size       int
 	candidates []int
 
 	active    bool
-	packet    uint32
+	packet    uint64
 	candidate int
 	deadline  time.Time
 }
@@ -127,7 +134,7 @@ func (m *mtuState) nextBelow(current int) (int, bool) {
 	return next, true
 }
 
-func (m *mtuState) start(candidate int, packetNumber uint32, now time.Time) {
+func (m *mtuState) start(candidate int, packetNumber uint64, now time.Time) {
 	m.active = true
 	m.candidate = candidate
 	m.packet = packetNumber

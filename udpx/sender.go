@@ -36,6 +36,8 @@ type outFrame struct {
 	buffer *[]byte
 
 	stream *Stream
+
+	message *datagramMessage
 }
 
 func (f *outFrame) release() {
@@ -93,7 +95,7 @@ type sender struct {
 
 	ccMode string
 
-	sendPacket uint32
+	sendPacket uint64
 	probes     int
 	probeSince time.Time
 	lastSentAt time.Time
@@ -130,6 +132,10 @@ func (s *sender) resetPath() {
 	for _, packet := range s.inFlight.clear() {
 		for index := range packet.frames {
 			frame := packet.frames[index]
+			if frame.message != nil {
+				requeueMessage(frame.message, &retransmit)
+				continue
+			}
 			if retransmittable(frame.payload[0] & frameTypeMask) {
 				frame.kind = frameData
 				retransmit = append(retransmit, frame)
@@ -146,7 +152,7 @@ func (s *sender) resetPath() {
 	s.mtuQueued = false
 	s.probeSize = 0
 	s.mtu = mtuState{}
-	s.mtu.init(mtuMin, s.conn.options.MTU, s.conn.RemoteAddr(), s.loadMTU())
+	s.mtu.init(initialMTU(s.conn.options.MTU), s.conn.options.MTU, s.conn.RemoteAddr(), s.loadMTU())
 	s.rtt = rttEstimator{}
 	s.cc = newCongestionController()
 	s.cc.SetMinRTTProvider(&s.rtt)
@@ -274,7 +280,7 @@ func (s *sender) runTimers(now time.Time) error {
 	return nil
 }
 
-func (s *sender) dropProbe(packetNumber uint32) {
+func (s *sender) dropProbe(packetNumber uint64) {
 	for _, packet := range s.inFlight.packets {
 		if packet.packetNumber != packetNumber {
 			continue
@@ -364,7 +370,7 @@ func (s *sender) ackRangeLifetime() time.Duration {
 	return max(ackRangeLifetime, 4*s.rtt.smoothed)
 }
 
-func (s *sender) rxPacket(packetNumber uint32, ackEliciting bool, now time.Time) {
+func (s *sender) rxPacket(packetNumber uint64, ackEliciting bool, now time.Time) {
 	s.idleAt = now.Add(s.conn.options.IdleTimeout)
 	if !ackEliciting {
 		return

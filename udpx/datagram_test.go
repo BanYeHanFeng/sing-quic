@@ -118,3 +118,44 @@ func TestDatagramFragmentsOutOfOrder(t *testing.T) {
 		t.Fatalf("%d of %d datagrams arrived", len(arrived), len(payloads))
 	}
 }
+
+// 换路径时队列与在途里还有一条大数据报：它按新路径的 MTU 重新分片送达，后面的数据报不被它挡住。
+func TestDatagramSurvivesPathReset(t *testing.T) {
+	client, server, listener := testSetup(t, Options{}, Options{})
+	defer listener.Close()
+	ctx := testContext(t, 10*time.Second)
+	stream, err := client.OpenStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted, err := server.AcceptStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = accepted.Close()
+	_ = stream.Close()
+	big := testPayload(16 * 1024)
+	if err = client.SendDatagram(big); err != nil {
+		t.Fatal(err)
+	}
+	if err = client.Migrate(udpConn(t), client.RemoteAddr()); err != nil {
+		t.Fatal(err)
+	}
+	if err = client.SendDatagram([]byte("after")); err != nil {
+		t.Fatal(err)
+	}
+	datagram, err := server.ReceiveDatagram(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(datagram, big) {
+		t.Fatalf("the datagram of %d bytes arrived as %d bytes", len(big), len(datagram))
+	}
+	datagram, err = server.ReceiveDatagram(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(datagram) != "after" {
+		t.Fatalf("read %q", datagram)
+	}
+}

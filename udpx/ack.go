@@ -26,14 +26,16 @@ const (
 
 	ackDelayLimit = math.MaxUint16 * time.Microsecond
 
+	ackFixedLen = 8 + 2 + 1
+
 	timerGranularity = time.Millisecond
 
 	initialRTT = 333 * time.Millisecond
 )
 
 type pnRange struct {
-	start uint32
-	end   uint32
+	start uint64
+	end   uint64
 }
 
 type receivedRange struct {
@@ -44,10 +46,10 @@ type receivedRange struct {
 type pnRanges struct {
 	ranges []receivedRange
 	// lowest 以下的包号已经退出记录：它们要么早已被对端判丢，要么被区间上限挤出。
-	lowest uint32
+	lowest uint64
 }
 
-func (r *pnRanges) add(pn uint32, now time.Time) bool {
+func (r *pnRanges) add(pn uint64, now time.Time) bool {
 	if pn < r.lowest || r.contains(pn) {
 		return false
 	}
@@ -101,7 +103,7 @@ func (r *pnRanges) expire(now time.Time, lifetime time.Duration) {
 	r.ranges = kept
 }
 
-func (r *pnRanges) contains(pn uint32) bool {
+func (r *pnRanges) contains(pn uint64) bool {
 	for _, current := range r.ranges {
 		if pn < current.start {
 			continue
@@ -111,7 +113,7 @@ func (r *pnRanges) contains(pn uint32) bool {
 	return false
 }
 
-func (r *pnRanges) largest() (uint32, bool) {
+func (r *pnRanges) largest() (uint64, bool) {
 	if len(r.ranges) == 0 {
 		return 0, false
 	}
@@ -121,28 +123,28 @@ func (r *pnRanges) largest() (uint32, bool) {
 type ack struct {
 	ranges  [maxAckRanges]pnRange
 	delay   time.Duration
-	largest uint32
+	largest uint64
 	count   int
 }
 
 func parseAckFrame(body []byte) (ack, error) {
-	if len(body) < 4+2+1 {
+	if len(body) < ackFixedLen {
 		return ack{}, errShortFrame
 	}
-	count := int(body[6])
+	count := int(body[ackFixedLen-1])
 	if count == 0 || count > maxAckRanges {
 		return ack{}, E.New("acknowledgement of ", count, " ranges")
 	}
-	if len(body) < 4+2+1+count*8 {
+	if len(body) < ackFixedLen+count*16 {
 		return ack{}, errShortFrame
 	}
 	var result ack
-	result.largest = binary.BigEndian.Uint32(body)
-	result.delay = time.Duration(binary.BigEndian.Uint16(body[4:])) * time.Microsecond
+	result.largest = binary.BigEndian.Uint64(body)
+	result.delay = time.Duration(binary.BigEndian.Uint16(body[8:])) * time.Microsecond
 	result.count = count
 	for index := range count {
-		start := binary.BigEndian.Uint32(body[7+index*8:])
-		end := binary.BigEndian.Uint32(body[7+index*8+4:])
+		start := binary.BigEndian.Uint64(body[ackFixedLen+index*16:])
+		end := binary.BigEndian.Uint64(body[ackFixedLen+index*16+8:])
 		if start > end {
 			return ack{}, E.New("acknowledged range of ", start, " above ", end)
 		}
@@ -152,15 +154,15 @@ func parseAckFrame(body []byte) (ack, error) {
 }
 
 func (a ack) appendTo(dst []byte) []byte {
-	bodyLen := 4 + 2 + 1 + a.count*8
+	bodyLen := ackFixedLen + a.count*16
 	dst = append(dst, frameTypeAck, byte(bodyLen>>8), byte(bodyLen))
-	dst = binary.BigEndian.AppendUint32(dst, a.largest)
+	dst = binary.BigEndian.AppendUint64(dst, a.largest)
 	delay := min(a.delay, ackDelayLimit)
 	dst = binary.BigEndian.AppendUint16(dst, uint16(delay/time.Microsecond))
 	dst = append(dst, byte(a.count))
 	for index := range a.count {
-		dst = binary.BigEndian.AppendUint32(dst, a.ranges[index].start)
-		dst = binary.BigEndian.AppendUint32(dst, a.ranges[index].end)
+		dst = binary.BigEndian.AppendUint64(dst, a.ranges[index].start)
+		dst = binary.BigEndian.AppendUint64(dst, a.ranges[index].end)
 	}
 	return dst
 }
@@ -172,7 +174,7 @@ type ackScheduler struct {
 	pending   bool
 }
 
-func (s *ackScheduler) received(pn uint32, now time.Time) bool {
+func (s *ackScheduler) received(pn uint64, now time.Time) bool {
 	previousLargest, hadLargest := s.ranges.largest()
 	if !s.ranges.add(pn, now) {
 		return false

@@ -160,8 +160,8 @@ func TestParseHeaderRejects(t *testing.T) {
 	for _, packet := range [][]byte{
 		nil,
 		make([]byte, headerLen-1),
-		append(append(make([]byte, connectionIDLen), packetReservedMask), 0, 0, 0, 0),
-		append(append(make([]byte, connectionIDLen), 3), 0, 0, 0, 0),
+		append(append(make([]byte, connectionIDLen), packetReservedMask), make([]byte, packetNumberLen)...),
+		append(append(make([]byte, connectionIDLen), 3), make([]byte, packetNumberLen)...),
 	} {
 		if _, err := parseHeader(packet); err == nil {
 			t.Fatalf("parsed a packet of %d bytes", len(packet))
@@ -244,13 +244,20 @@ func TestAckFrameRoundTrip(t *testing.T) {
 }
 
 func TestAckParseRejects(t *testing.T) {
+	header := func(count byte) []byte {
+		return append(make([]byte, ackFixedLen-1), count)
+	}
+	rangeOf := func(start, end uint64) []byte {
+		return binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint64(nil, start), end)
+	}
 	for _, body := range [][]byte{
 		nil,
-		{0, 0, 0, 1, 0, 0},
-		{0, 0, 0, 1, 0, 0, 0},
-		{0, 0, 0, 1, 0, 0, 33, 0, 0, 0, 0, 0, 0, 0, 0},
-		{0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 9, 0, 0, 0, 1},
-		{0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 1},
+		make([]byte, ackFixedLen-1),
+		header(0),
+		header(maxAckRanges + 1),
+		append(header(1), make([]byte, 15)...),
+		append(header(1), rangeOf(9, 1)...),
+		append(header(2), append(rangeOf(1, 4), rangeOf(6, 9)...)[:16+15]...),
 	} {
 		if _, err := parseAckFrame(body); err == nil {
 			t.Fatalf("parsed an acknowledgement of %d bytes", len(body))
@@ -259,8 +266,8 @@ func TestAckParseRejects(t *testing.T) {
 }
 
 func FuzzParseAck(f *testing.F) {
-	f.Add([]byte{0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1})
-	f.Add([]byte{0, 0, 0, 9, 0, 1, 2, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 6, 0, 0, 0, 2})
+	f.Add(append(make([]byte, ackFixedLen-1), 1))
+	f.Add(ack{largest: 9, delay: 1000, count: 2, ranges: [maxAckRanges]pnRange{{start: 6, end: 9}, {start: 1, end: 4}}}.appendTo(nil)[frameHeaderLen:])
 	f.Fuzz(func(t *testing.T, body []byte) {
 		parsed, err := parseAckFrame(body)
 		if err != nil {
