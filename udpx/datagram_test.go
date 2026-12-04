@@ -2,6 +2,9 @@ package udpx
 
 import (
 	"bytes"
+	"net"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -121,7 +124,7 @@ func TestDatagramFragmentsOutOfOrder(t *testing.T) {
 
 // 换路径时队列与在途里还有一条大数据报：它按新路径的 MTU 重新分片送达，后面的数据报不被它挡住。
 func TestDatagramSurvivesPathReset(t *testing.T) {
-	client, server, listener := testSetup(t, Options{}, Options{})
+	client, server, listener, repath := testSetupRepath(t, Options{}, Options{})
 	defer listener.Close()
 	ctx := testContext(t, 10*time.Second)
 	stream, err := client.OpenStream(ctx)
@@ -138,10 +141,67 @@ func TestDatagramSurvivesPathReset(t *testing.T) {
 	if err = client.SendDatagram(big); err != nil {
 		t.Fatal(err)
 	}
-	if err = client.Migrate(udpConn(t), client.RemoteAddr()); err != nil {
+	repath(udpConn(t))
+	if err = client.SendDatagram([]byte("after")); err != nil {
 		t.Fatal(err)
 	}
-	if err = client.SendDatagram([]byte("after")); err != nil {
+	datagram, err := server.ReceiveDatagram(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(datagram, big) {
+		t.Fatalf("the datagram of %d bytes arrived as %d bytes", len(big), len(datagram))
+	}
+	datagram, err = server.ReceiveDatagram(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(datagram) != "after" {
+		t.Fatalf("read %q", datagram)
+	}
+}
+
+// cappedSocket 记下发出去的最大包，并在 capped 置位后拒收超过 mtuMin 的包，模拟路径的 MTU 变小。
+type cappedSocket struct {
+	net.PacketConn
+	capped  atomic.Bool
+	largest atomic.Int64
+}
+
+func (c *cappedSocket) WriteTo(p []byte, addr net.Addr) (int, error) {
+	c.largest.Store(max(c.largest.Load(), int64(len(p))))
+	if c.capped.Load() && len(p) > mtuMin {
+		return 0, syscall.EMSGSIZE
+	}
+	return c.PacketConn.WriteTo(p, addr)
+}
+
+// 路径的 MTU 变小时，队列里的大数据报按新的大小重新分片送达，后面的数据报不被它挡住。
+func TestDatagramRefragmentsWhenThePathShrinks(t *testing.T) {
+	socket := &cappedSocket{PacketConn: udpConn(t)}
+	credential := NewCredential("password")
+	listenerConn := udpConn(t)
+	listener, peers := testListen(t, listenerConn, credential, Options{MTU: mtuIPv4})
+	defer listener.Close()
+	ctx := testContext(t, 10*time.Second)
+	client := testDial(t, ctx, socket, listenerConn.LocalAddr(), credential, Options{})
+	server := testAccept(t, ctx, peers)
+	// 等客户端把 MTU 探测到最大并确认。
+	for socket.largest.Load() < mtuIPv4 {
+		select {
+		case <-ctx.Done():
+			t.Fatal("the client never probed the largest MTU")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	time.Sleep(50 * time.Millisecond)
+	socket.capped.Store(true)
+	// 足够大，一批发不完：MTU 下调时它正发到一半。
+	big := testPayload(60 * 1024)
+	if err := client.SendDatagram(big); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.SendDatagram([]byte("after")); err != nil {
 		t.Fatal(err)
 	}
 	datagram, err := server.ReceiveDatagram(ctx)

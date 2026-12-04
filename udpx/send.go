@@ -51,6 +51,9 @@ func (c *Conn) sendLoop() {
 	timer := time.NewTimer(time.Hour)
 	defer timer.Stop()
 	for {
+		if c.repath.Swap(false) {
+			c.recoverPath()
+		}
 		outcome := c.step(time.Now())
 		if len(outcome.packets) > 0 {
 			c.write(outcome)
@@ -69,10 +72,9 @@ func (c *Conn) sendLoop() {
 	}
 }
 
-// recoverPath 路径失效时请上层给一条新 socket：换好之后在途的这批包已经重新排队，
+// recoverPath 请上层给一条新 socket：换好之后在途的这批包已经重新排队，
 // 继续用同一条连接发送，流与通道都不用断。
-func (c *Conn) recoverPath(cause error) bool {
-	c.logDebug("path failed: ", cause)
+func (c *Conn) recoverPath() bool {
 	socket, remote, err := c.options.NewPath()
 	if err != nil {
 		c.logDebug("no new path: ", err)
@@ -108,8 +110,11 @@ func (c *Conn) write(outcome stepOutcome) {
 		return
 	}
 	if !isMessageTooLong(err) {
-		if c.options.NewPath != nil && isPathFailure(err) && c.recoverPath(err) {
-			return
+		if c.options.NewPath != nil && isPathFailure(err) {
+			c.logDebug("path failed: ", err)
+			if c.recoverPath() {
+				return
+			}
 		}
 		c.close(err, false)
 		return

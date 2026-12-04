@@ -12,13 +12,19 @@ import (
 )
 
 // 接口变化后把连接换到新 socket：流不动，服务端跟到新的源地址。
-func TestMigrateKeepsStreams(t *testing.T) {
+func TestRepathKeepsStreams(t *testing.T) {
 	credential := NewCredential("password")
 	listenerConn := udpConn(t)
 	listener, peers := testListen(t, listenerConn, credential, Options{MTU: mtuIPv4})
 	defer listener.Close()
 	ctx := testContext(t, 20*time.Second)
-	client := testDial(t, ctx, udpConn(t), listenerConn.LocalAddr(), credential, Options{MTU: mtuIPv4})
+	migrated := udpConn(t)
+	client := testDial(t, ctx, udpConn(t), listenerConn.LocalAddr(), credential, Options{
+		MTU: mtuIPv4,
+		NewPath: func() (net.PacketConn, net.Addr, error) {
+			return migrated, listenerConn.LocalAddr(), nil
+		},
+	})
 	server := testAccept(t, ctx, peers)
 	stream, err := client.OpenStream(ctx)
 	if err != nil {
@@ -35,14 +41,8 @@ func TestMigrateKeepsStreams(t *testing.T) {
 	}
 	readAll(t, accepted, len(payload))
 
-	migrated := udpConn(t)
-	err = client.Migrate(migrated, listenerConn.LocalAddr())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if client.LocalAddr().String() != migrated.LocalAddr().String() {
-		t.Fatalf("the connection still sends from %v", client.LocalAddr())
-	}
+	client.Repath()
+	waitPath(t, client.Conn, migrated)
 
 	afterMigration := testPayload(8192)
 	_, err = stream.Write(afterMigration)
@@ -60,9 +60,9 @@ func TestMigrateKeepsStreams(t *testing.T) {
 	}
 }
 
-// 迁移时在途的数据不会丢：resetPath 把它们重新排队，换到新路径后照旧送达。
-func TestMigrateRequeuesFlightData(t *testing.T) {
-	client, server, listener := testSetup(t, Options{}, Options{})
+// 换路径时在途的数据不会丢：resetPath 把它们重新排队，换到新路径后照旧送达。
+func TestRepathRequeuesFlightData(t *testing.T) {
+	client, server, listener, repath := testSetupRepath(t, Options{}, Options{})
 	defer listener.Close()
 	defer server.CloseWithError(nil)
 	ctx := testContext(t, 20*time.Second)
@@ -79,40 +79,9 @@ func TestMigrateRequeuesFlightData(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = client.Migrate(udpConn(t), client.RemoteAddr())
-	if err != nil {
-		t.Fatal(err)
-	}
+	repath(udpConn(t))
 	if read := readAll(t, accepted, len(payload)); !bytes.Equal(read, payload) {
 		t.Fatal("the payload arrived corrupted across the migration")
-	}
-}
-
-func TestMigrateRefusedWithoutOwnSocket(t *testing.T) {
-	client, server, listener := testSetup(t, Options{}, Options{})
-	defer listener.Close()
-	defer server.CloseWithError(nil)
-	err := server.Migrate(udpConn(t), client.LocalAddr())
-	if err == nil {
-		t.Fatal("a connection that shares its socket migrated")
-	}
-	err = client.Migrate(nil, client.RemoteAddr())
-	if err == nil {
-		t.Fatal("a connection migrated without a target")
-	}
-}
-
-func TestMigrateRefusedAfterClose(t *testing.T) {
-	client, server, listener := testSetup(t, Options{}, Options{})
-	defer listener.Close()
-	_ = server.CloseWithError(nil)
-	_ = client.CloseWithError(nil)
-	err := client.Migrate(udpConn(t), client.RemoteAddr())
-	if err == nil {
-		t.Fatal("a closed connection migrated")
-	}
-	if !IsNormalClose(err) {
-		t.Fatalf("the migration failed with %v", err)
 	}
 }
 
@@ -126,13 +95,22 @@ func TestSameHost(t *testing.T) {
 	}
 }
 
-func TestMigrateAcrossAddresses(t *testing.T) {
+func TestRepathAcrossAddresses(t *testing.T) {
 	credential := NewCredential("password")
 	listenerConn := udpConn(t)
 	listener, peers := testListen(t, listenerConn, credential, Options{MTU: mtuIPv4})
 	defer listener.Close()
 	ctx := testContext(t, 20*time.Second)
-	client := testDial(t, ctx, udpConn(t), listenerConn.LocalAddr(), credential, Options{MTU: mtuIPv4})
+	moved, err := net.ListenPacket("udp", "127.0.0.2:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := testDial(t, ctx, udpConn(t), listenerConn.LocalAddr(), credential, Options{
+		MTU: mtuIPv4,
+		NewPath: func() (net.PacketConn, net.Addr, error) {
+			return moved, listenerConn.LocalAddr(), nil
+		},
+	})
 	server := testAccept(t, ctx, peers)
 	stream, err := client.OpenStream(ctx)
 	if err != nil {
@@ -148,14 +126,8 @@ func TestMigrateAcrossAddresses(t *testing.T) {
 		t.Fatal(err)
 	}
 	readAll(t, accepted, len(payload))
-	moved, err := net.ListenPacket("udp", "127.0.0.2:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = client.Migrate(moved, listenerConn.LocalAddr())
-	if err != nil {
-		t.Fatal(err)
-	}
+	client.Repath()
+	waitPath(t, client.Conn, moved)
 	_, err = stream.Write(payload)
 	if err != nil {
 		t.Fatal(err)
@@ -232,8 +204,8 @@ func TestPathFailureMigrates(t *testing.T) {
 	}
 }
 
-func TestMigrateUnderLoad(t *testing.T) {
-	client, server, listener := testSetup(t, Options{}, Options{})
+func TestRepathUnderLoad(t *testing.T) {
+	client, server, listener, repath := testSetupRepath(t, Options{}, Options{})
 	defer listener.Close()
 	defer server.CloseWithError(nil)
 	ctx := testContext(t, 30*time.Second)
@@ -276,9 +248,7 @@ func TestMigrateUnderLoad(t *testing.T) {
 	}()
 	for range 12 {
 		time.Sleep(5 * time.Millisecond)
-		if err = client.Migrate(udpConn(t), client.RemoteAddr()); err != nil {
-			t.Fatal(err)
-		}
+		repath(udpConn(t))
 	}
 	wg.Wait()
 	if writeErr != nil {

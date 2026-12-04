@@ -2,6 +2,7 @@ package udpx
 
 import (
 	"context"
+	"errors"
 	"net"
 	"testing"
 	"time"
@@ -178,6 +179,42 @@ func testSetup(t *testing.T, clientOptions, serverOptions Options) (*testPeer, *
 	client := testDial(t, testContext(t, 5*time.Second), udpConn(t), listenerConn.LocalAddr(), credential, clientOptions)
 	server := testAccept(t, testContext(t, 5*time.Second), peers)
 	return client, server, listener
+}
+
+// waitPath 等连接换到 socket 上。
+func waitPath(t *testing.T, conn *Conn, socket net.PacketConn) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for conn.LocalAddr().String() != socket.LocalAddr().String() {
+		if time.Now().After(deadline) {
+			t.Fatal("the connection did not take the new path")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// testSetupRepath 建好连接后返回一个换路径的函数：它把连接换到给定的 socket 上并等换完。
+func testSetupRepath(t *testing.T, clientOptions, serverOptions Options) (*testPeer, *testPeer, *Listener, func(net.PacketConn)) {
+	t.Helper()
+	sockets := make(chan net.PacketConn, 1)
+	var client *testPeer
+	clientOptions.NewPath = func() (net.PacketConn, net.Addr, error) {
+		select {
+		case socket := <-sockets:
+			return socket, client.RemoteAddr(), nil
+		default:
+			return nil, nil, errors.New("no socket to switch to")
+		}
+	}
+	var server *testPeer
+	var listener *Listener
+	client, server, listener = testSetup(t, clientOptions, serverOptions)
+	return client, server, listener, func(socket net.PacketConn) {
+		t.Helper()
+		sockets <- socket
+		client.Repath()
+		waitPath(t, client.Conn, socket)
+	}
 }
 
 func testPayload(size int) []byte {
