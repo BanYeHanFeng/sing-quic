@@ -23,7 +23,7 @@ type sentPacket struct {
 	traced       []traceFrame
 	data         []byte
 	size         int
-	packetNumber uint32
+	packetNumber uint64
 	ackEliciting bool
 	mtu          bool
 	sendState    congestion.SendState
@@ -74,7 +74,7 @@ func (f *inFlight) ack(ranges []pnRange) []*sentPacket {
 	return acked
 }
 
-func (f *inFlight) lost(now time.Time, largestAcked uint32, lossDelay time.Duration, ackTruncated bool) []lostPacket {
+func (f *inFlight) lost(now time.Time, largestAcked uint64, lossDelay time.Duration, ackTruncated bool) []lostPacket {
 	var lost []lostPacket
 	for _, packet := range f.packets {
 		trigger := lostTrigger(packet, now, largestAcked, lossDelay, ackTruncated)
@@ -123,7 +123,7 @@ func (f *inFlight) recount() {
 	f.bytes = bytes
 }
 
-func coversPacketNumber(ranges []pnRange, packetNumber uint32) bool {
+func coversPacketNumber(ranges []pnRange, packetNumber uint64) bool {
 	for _, current := range ranges {
 		if packetNumber < current.start {
 			continue
@@ -133,7 +133,7 @@ func coversPacketNumber(ranges []pnRange, packetNumber uint32) bool {
 	return false
 }
 
-func lostTrigger(packet *sentPacket, now time.Time, largestAcked uint32, lossDelay time.Duration, ackTruncated bool) string {
+func lostTrigger(packet *sentPacket, now time.Time, largestAcked uint64, lossDelay time.Duration, ackTruncated bool) string {
 	if largestAcked < packet.packetNumber {
 		return ""
 	}

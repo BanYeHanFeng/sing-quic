@@ -156,3 +156,63 @@ func TestMTURememberedAcrossSessions(t *testing.T) {
 		t.Fatalf("the second session needed %v to reach %d bytes", second, limit)
 	}
 }
+
+// 换路径之后，配置好的 MTU 仍然是它，不会被悄悄改回最小值。
+func TestMTUSurvivesMigration(t *testing.T) {
+	const mtu = 1352
+	credential := NewCredential("password")
+	listenerConn := udpConn(t)
+	listener, peers := testListen(t, listenerConn, credential, Options{MTU: mtu})
+	defer listener.Close()
+	link := newSimulatedLink(t, listenerConn.LocalAddr(), linkOptions{})
+	ctx := testContext(t, 20*time.Second)
+	client := testDial(t, ctx, udpConn(t), link.clientAddr(), credential, Options{MTU: mtu})
+	defer client.CloseWithError(nil)
+	server := testAccept(t, ctx, peers)
+	transfer := func() {
+		t.Helper()
+		stream, err := client.OpenStream(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		accepted, err := server.AcceptStream(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload := testPayload(128 * 1024)
+		go func() {
+			_, _ = stream.Write(payload)
+			_ = stream.CloseWrite()
+		}()
+		go func() {
+			_, _ = accepted.Write(payload)
+			_ = accepted.CloseWrite()
+		}()
+		read, err := readExactly(accepted, len(payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		requirePayload(t, read, payload)
+		read, err = readExactly(stream, len(payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		requirePayload(t, read, payload)
+		_ = stream.Close()
+		_ = accepted.Close()
+	}
+	transfer()
+	if err := client.Migrate(udpConn(t), client.RemoteAddr()); err != nil {
+		t.Fatal(err)
+	}
+	link.resetLargest()
+	transfer()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if link.largestFromClient() == mtu && link.largestFromServer() == mtu {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("largest packets after the migration: %d from the client, %d from the server", link.largestFromClient(), link.largestFromServer())
+}

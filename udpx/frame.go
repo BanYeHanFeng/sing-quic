@@ -14,7 +14,7 @@ import (
 const (
 	connectionIDLen = 8
 
-	packetNumberLen = 4
+	packetNumberLen = 8
 
 	headerLen = connectionIDLen + 1 + packetNumberLen
 
@@ -49,13 +49,13 @@ type connectionID [connectionIDLen]byte
 type header struct {
 	ConnectionID connectionID
 	Type         uint8
-	PacketNumber uint32
+	PacketNumber uint64
 }
 
 func (h header) appendTo(dst []byte) []byte {
 	dst = append(dst, h.ConnectionID[:]...)
 	dst = append(dst, h.Type)
-	return binary.BigEndian.AppendUint32(dst, h.PacketNumber)
+	return binary.BigEndian.AppendUint64(dst, h.PacketNumber)
 }
 
 func parseHeader(packet []byte) (header, error) {
@@ -68,7 +68,7 @@ func parseHeader(packet []byte) (header, error) {
 	}
 	h := header{
 		Type:         flags & packetTypeMask,
-		PacketNumber: binary.BigEndian.Uint32(packet[connectionIDLen+1:]),
+		PacketNumber: binary.BigEndian.Uint64(packet[connectionIDLen+1:]),
 	}
 	copy(h.ConnectionID[:], packet[:connectionIDLen])
 	switch h.Type {
@@ -95,7 +95,7 @@ func newPacketCipher(key []byte) (packetCipher, error) {
 	return packetCipher{aead: aead}, nil
 }
 
-func (c *packetCipher) seal(packet []byte, payloadStart int, packetNumber uint32) {
+func (c *packetCipher) seal(packet []byte, payloadStart int, packetNumber uint64) {
 	nonce := appendNonce(c.nonce[:0], packetNumber)
 	clearHeader := packet[:payloadStart]
 	c.aead.Seal(clearHeader, nonce, packet[payloadStart:len(packet)-tagLen], clearHeader)
@@ -118,9 +118,9 @@ func (c *packetCipher) open(packet []byte) (header, []byte, error) {
 	return h, payload, nil
 }
 
-func appendNonce(dst []byte, packetNumber uint32) []byte {
-	dst = append(dst, 0, 0, 0, 0, 0, 0, 0, 0)
-	return binary.BigEndian.AppendUint32(dst, packetNumber)
+func appendNonce(dst []byte, packetNumber uint64) []byte {
+	dst = append(dst, 0, 0, 0, 0)
+	return binary.BigEndian.AppendUint64(dst, packetNumber)
 }
 
 const (

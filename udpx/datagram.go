@@ -1,6 +1,7 @@
 package udpx
 
 import (
+	"bytes"
 	"context"
 	"time"
 
@@ -8,8 +9,6 @@ import (
 )
 
 const (
-	maxDatagramFragments = 255
-
 	maxDatagramSize = 0xffff
 
 	maxDatagramReassemblyCount = 64
@@ -117,6 +116,50 @@ func (d *datagramDefragger) remove(key datagramKey) {
 	delete(d.entries, key)
 }
 
+// datagramMessage 是排队中的整条数据报：分片长度在第一次打包时按当时的 payloadSize 定下，
+// 之后 payloadSize 变了就从头重新分片。
+type datagramMessage struct {
+	id     uint16
+	data   []byte
+	next   uint8
+	total  uint8
+	queued bool
+}
+
+func (m *datagramMessage) prepare(payloadSize int) int {
+	fragmentLen := payloadSize - datagramHeaderLen
+	total := max((len(m.data)+fragmentLen-1)/fragmentLen, 1)
+	if m.next > 0 && int(m.total) != total {
+		m.next = 0
+	}
+	if m.next == 0 {
+		m.total = uint8(total)
+	}
+	return fragmentLen
+}
+
+func (m *datagramMessage) nextSize(fragmentLen int) int {
+	return datagramHeaderLen + min(fragmentLen, len(m.data)-int(m.next)*fragmentLen)
+}
+
+func (m *datagramMessage) fragment(fragmentLen int) []byte {
+	start := int(m.next) * fragmentLen
+	end := min(start+fragmentLen, len(m.data))
+	payload := appendDatagramHeader(nil, m.id, m.next, m.total, end-start)
+	payload = append(payload, m.data[start:end]...)
+	m.next++
+	return payload
+}
+
+func requeueMessage(m *datagramMessage, queue *[]outFrame) {
+	m.next = 0
+	if m.queued {
+		return
+	}
+	m.queued = true
+	*queue = append(*queue, outFrame{message: m})
+}
+
 func (c *Conn) SendDatagram(data []byte) error {
 	select {
 	case <-c.ctx.Done():
@@ -127,23 +170,11 @@ func (c *Conn) SendDatagram(data []byte) error {
 		return E.New("datagram of ", len(data), " bytes is larger than ", maxDatagramSize)
 	}
 	c.sendMu.Lock()
-	message := c.send.datagramMessage
+	message := &datagramMessage{id: c.send.datagramMessage, data: bytes.Clone(data), queued: true}
 	c.send.datagramMessage++
-	fragmentLen := c.send.payloadSize() - datagramHeaderLen
-	fragmentCount := max((len(data)+fragmentLen-1)/fragmentLen, 1)
-	if fragmentCount > maxDatagramFragments {
-		c.sendMu.Unlock()
-		return E.New("datagram of ", len(data), " bytes does not fit in ", maxDatagramFragments, " fragments")
-	}
-	for index := range fragmentCount {
-		start := index * fragmentLen
-		end := min(start+fragmentLen, len(data))
-		payload := appendDatagramHeader(nil, message, uint8(index), uint8(fragmentCount), end-start)
-		payload = append(payload, data[start:end]...)
-		c.send.queueData(outFrame{payload: payload})
-	}
+	c.send.queueData(outFrame{message: message})
 	c.sendMu.Unlock()
-	c.tracer.record("udpx:datagram_sent", traceDatagram{Message: message, Fragments: fragmentCount, Length: len(data)})
+	c.tracer.record("udpx:datagram_sent", traceDatagram{Message: message.id, Fragments: 0, Length: len(data)})
 	c.wake()
 	return nil
 }

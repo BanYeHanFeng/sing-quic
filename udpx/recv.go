@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-func (c *Conn) rxDone(packetNumber uint32, ackEliciting bool, now time.Time) {
+func (c *Conn) rxDone(packetNumber uint64, ackEliciting bool, now time.Time) {
 	c.sendMu.Lock()
 	c.send.rxPacket(packetNumber, ackEliciting, now)
 	c.sendMu.Unlock()
@@ -52,7 +52,7 @@ func (c *Conn) handlePacket(packet []byte, source net.Addr) error {
 	return err
 }
 
-func (c *Conn) recordPacketReceived(packetNumber uint32, packetSize int, frames []traceFrame) {
+func (c *Conn) recordPacketReceived(packetNumber uint64, packetSize int, frames []traceFrame) {
 	if c.tracer == nil {
 		return
 	}
@@ -73,7 +73,7 @@ func ackElicitingFrame(frameType uint8) bool {
 	}
 }
 
-func (c *Conn) handlePayload(packetNumber uint32, payload []byte, packetSize int, now time.Time) error {
+func (c *Conn) handlePayload(packetNumber uint64, payload []byte, packetSize int, now time.Time) error {
 	var frames []traceFrame
 	ackEliciting := false
 	for len(payload) > 0 {

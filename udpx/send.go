@@ -181,6 +181,10 @@ func (s *sender) releaseFailed(failed []*sentPacket) {
 		}
 		for index := range sent.frames {
 			frame := sent.frames[index]
+			if frame.message != nil {
+				requeueMessage(frame.message, &retransmit)
+				continue
+			}
 			if frame.kind == frameMTU {
 				frame.release()
 				continue
@@ -243,12 +247,54 @@ func (s *sender) takeFrames() ([]outFrame, bool) {
 	if !windowOpen && s.data[0].kind != frameProbe {
 		return nil, false
 	}
-	if s.data[0].size() > s.payloadSize() && s.data[0].stream != nil {
-		s.splitHead(s.payloadSize())
+	return s.takeData(windowOpen), true
+}
+
+// takeData 按当前 payloadSize 取一包帧：流帧装不下就切开，数据报按当前大小分片。
+func (s *sender) takeData(windowOpen bool) []outFrame {
+	room := s.payloadSize()
+	var frames []outFrame
+	for len(s.data) > 0 {
+		frame := s.data[0]
+		if frame.kind == frameMTU || (!windowOpen && frame.kind == frameData) {
+			break
+		}
+		size := frame.size()
+		if frame.message != nil {
+			fragmentLen := frame.message.prepare(s.payloadSize())
+			size = frame.message.nextSize(fragmentLen)
+			if size > room {
+				break
+			}
+			frames = append(frames, outFrame{payload: frame.message.fragment(fragmentLen), message: frame.message})
+			room -= size
+			if int(frame.message.next) < int(frame.message.total) {
+				break
+			}
+			frame.message.queued = false
+		} else if size > room {
+			if len(frames) > 0 {
+				break
+			}
+			if frame.stream == nil {
+				s.data = s.data[1:]
+				s.conn.logDebug("dropped a frame of ", size, " bytes that does not fit in ", room)
+				continue
+			}
+			s.splitHead(room)
+			frame = s.data[0]
+			frames = append(frames, frame)
+			room -= frame.size()
+		} else {
+			frames = append(frames, frame)
+			room -= size
+		}
+		s.data = s.data[1:]
 	}
-	return takePrefix(&s.data, s.payloadSize(), func(frame outFrame) bool {
-		return windowOpen || frame.kind != frameData
-	}), true
+	if len(s.data) == 0 {
+		s.data = nil
+	}
+	return frames
 }
 
 // takePrefix 从队首取帧组成一个包；遇到 MTU 探测、不允许取的帧或装不下时停下。

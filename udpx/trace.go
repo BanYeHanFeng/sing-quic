@@ -399,7 +399,7 @@ type traceConnectionClosed struct {
 
 type tracePacketHeader struct {
 	PacketType   string `json:"packet_type"`
-	PacketNumber uint32 `json:"packet_number"`
+	PacketNumber uint64 `json:"packet_number"`
 }
 
 type tracePacketRaw struct {
@@ -434,7 +434,7 @@ type traceFrame struct {
 	ErrorCode  int         `json:"error_code,omitempty"`
 	FinalSize  uint64      `json:"final_size,omitempty"`
 	AckDelay   float64     `json:"ack_delay,omitempty"`
-	AckRanges  [][2]uint32 `json:"acked_ranges,omitempty"`
+	AckRanges  [][2]uint64 `json:"acked_ranges,omitempty"`
 }
 
 type traceMetrics struct {
@@ -587,19 +587,19 @@ func traceFrameOf(payload []byte) traceFrame {
 
 func traceAckFrame(body []byte) traceFrame {
 	frame := traceFrame{FrameType: "ack", Length: len(body)}
-	if len(body) < 7 {
+	if len(body) < ackFixedLen {
 		return frame
 	}
-	frame.AckDelay = traceMillis(time.Duration(binary.BigEndian.Uint16(body[4:])) * time.Microsecond)
-	count := int(body[6])
-	if count == 0 || len(body) < 7+count*8 {
+	frame.AckDelay = traceMillis(time.Duration(binary.BigEndian.Uint16(body[8:])) * time.Microsecond)
+	count := int(body[ackFixedLen-1])
+	if count == 0 || len(body) < ackFixedLen+count*16 {
 		return frame
 	}
-	frame.AckRanges = make([][2]uint32, 0, count)
+	frame.AckRanges = make([][2]uint64, 0, count)
 	for index := range count {
-		start := binary.BigEndian.Uint32(body[7+index*8:])
-		end := binary.BigEndian.Uint32(body[7+index*8+4:])
-		frame.AckRanges = append(frame.AckRanges, [2]uint32{start, end})
+		start := binary.BigEndian.Uint64(body[ackFixedLen+index*16:])
+		end := binary.BigEndian.Uint64(body[ackFixedLen+index*16+8:])
+		frame.AckRanges = append(frame.AckRanges, [2]uint64{start, end})
 	}
 	return frame
 }

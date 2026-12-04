@@ -173,10 +173,7 @@ func newConn(socket net.PacketConn, io udpio.Conn, result handshakeResult, peer 
 		defragger: newDatagramDefragger(trace),
 	}
 	c.peerAddr.Store(&peer)
-	mtu := mtuMin
-	if options.MTU > 0 {
-		mtu = max(mtuMin, min(options.MTU, maxPacketSize))
-	}
+	mtu := initialMTU(options.MTU)
 	c.send.init(c, mtu)
 	role := "server"
 	if initiator {
