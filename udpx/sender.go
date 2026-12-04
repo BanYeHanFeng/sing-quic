@@ -89,7 +89,7 @@ type sender struct {
 	keepAliveAt time.Time
 
 	mtu             mtuState
-	datagramMessage uint16
+	datagramMessage uint32
 }
 
 func (s *sender) init(conn *Conn, mtu int) {
@@ -100,11 +100,26 @@ func (s *sender) init(conn *Conn, mtu int) {
 	s.cc.SetMinRTTProvider(&s.rtt)
 }
 
-// resetPath 换路径后重来：在途包重新排队，拥塞窗口、RTT 与 MTU 阶梯都按新路径算。
+// resetPath 换路径后重来：在途的可靠帧重新排队，拥塞窗口、RTT 与 MTU 阶梯都按新路径算。
+// 在途的数据报不重发：它们可能已经到了对端，重发只会让上层收到重复的包；
+// 队列里发了一半的数据报从头再切一遍。
 // 调用方持有 sendMu，并先更新对端地址，MTU 记忆才能记到新路径上。
 func (s *sender) resetPath(remote net.Addr) {
 	for _, packet := range s.inFlight.clear() {
-		s.requeueFrames(packet.takeFrames())
+		for _, frame := range packet.takeFrames() {
+			if frame.message == nil && frameSpecs[frame.payload[0]&frameTypeMask].retransmittable {
+				s.retransmit = append(s.retransmit, frame)
+			} else {
+				frame.release()
+			}
+		}
+	}
+	for _, queue := range [][]outFrame{s.probe, s.retransmit, s.fresh} {
+		for _, frame := range queue {
+			if frame.message != nil {
+				frame.message.next = 0
+			}
+		}
 	}
 	s.probes = 0
 	s.probeSince = time.Time{}
@@ -132,7 +147,7 @@ func (s *sender) queue(frame outFrame) {
 	s.fresh = append(s.fresh, frame)
 }
 
-// requeueFrames 把已经在途过的帧放回重传队列。
+// requeueFrames 把 socket 拒收的帧放回重传队列：这些包没有离开本机，重发不会重复。
 func (s *sender) requeueFrames(frames []outFrame) {
 	for index := range frames {
 		frame := frames[index]

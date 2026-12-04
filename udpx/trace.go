@@ -471,7 +471,7 @@ type traceMTUProbe struct {
 }
 
 type traceDatagramDrop struct {
-	Message uint16 `json:"message"`
+	Message uint32 `json:"message"`
 	Reason  string `json:"reason"`
 }
 
