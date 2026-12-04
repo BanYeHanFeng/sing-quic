@@ -11,11 +11,13 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-quic/udpx"
+	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+
 	"golang.org/x/sync/singleflight"
 )
 
@@ -192,8 +194,13 @@ func (c *Client) DialConn(ctx context.Context, destination M.Socksaddr) (net.Con
 }
 
 func writeRequest(stream *udpx.Stream, destination M.Socksaddr) error {
-	request := writeStreamRequest(nil, destination)
-	_, err := stream.Write(request)
+	request := buf.NewSize(1 + addressSerializer.AddrPortLen(destination))
+	defer request.Release()
+	err := writeStreamRequest(request, destination)
+	if err != nil {
+		return err
+	}
+	_, err = stream.Write(request.Bytes())
 	if err != nil {
 		return E.Cause(err, "write request")
 	}

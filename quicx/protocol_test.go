@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
 )
 
@@ -22,7 +23,11 @@ var testDestinations = []struct {
 func TestMessageRoundTrip(t *testing.T) {
 	for _, testCase := range testDestinations {
 		message := udpMessage{destination: testCase.destination, data: []byte("payload")}
-		packed := message.pack(7)
+		buffer, err := message.pack(7)
+		if err != nil {
+			t.Fatal(err)
+		}
+		packed := buffer.Bytes()
 		if channel := binary.BigEndian.Uint32(packed); channel != 7 {
 			t.Fatalf("channel %d", channel)
 		}
@@ -30,6 +35,7 @@ func TestMessageRoundTrip(t *testing.T) {
 			t.Fatalf("%v is packed as command %d family 0x%02x", testCase.destination, packed[4], packed[5])
 		}
 		command, destination, payload, err := parseMessage(packed[4:])
+		buffer.Release()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -72,11 +78,16 @@ func TestParseMessageRejects(t *testing.T) {
 
 func TestStreamRequestRoundTrip(t *testing.T) {
 	for _, testCase := range testDestinations {
-		request := writeStreamRequest(nil, testCase.destination)
+		buffer := buf.NewSize(1 + addressSerializer.AddrPortLen(testCase.destination))
+		if err := writeStreamRequest(buffer, testCase.destination); err != nil {
+			t.Fatal(err)
+		}
+		request := buffer.Bytes()
 		if request[0] != CommandConnect || request[1] != testCase.family {
 			t.Fatalf("%v is requested as command %d family 0x%02x", testCase.destination, request[0], request[1])
 		}
 		parsed, err := readStreamRequest(bytes.NewReader(request))
+		buffer.Release()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -102,8 +113,16 @@ func TestStreamRequestRejects(t *testing.T) {
 
 func FuzzMessage(f *testing.F) {
 	for _, testCase := range testDestinations {
-		f.Add(udpMessage{destination: testCase.destination, data: []byte("payload")}.pack(1))
-		f.Add(writeStreamRequest(nil, testCase.destination))
+		message, err := udpMessage{destination: testCase.destination, data: []byte("payload")}.pack(1)
+		if err != nil {
+			f.Fatal(err)
+		}
+		f.Add(message.Bytes())
+		request := buf.New()
+		if err = writeStreamRequest(request, testCase.destination); err != nil {
+			f.Fatal(err)
+		}
+		f.Add(request.Bytes())
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		_, destination, payload, err := parseMessage(data)

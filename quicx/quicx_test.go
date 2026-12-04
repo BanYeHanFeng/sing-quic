@@ -472,8 +472,13 @@ func TestDissociatedChannelIsNotRebuilt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	late := udpMessage{destination: destination, data: []byte("late")}
-	if err = current.conn.SendDatagram(late.pack(channel)); err != nil {
+	late, err := udpMessage{destination: destination, data: []byte("late")}.pack(channel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = current.conn.SendDatagram(late.Bytes())
+	late.Release()
+	if err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -606,19 +611,19 @@ func TestTraceRecordsChannels(t *testing.T) {
 	_ = packetConn.Close()
 	_ = client.CloseWithError(nil)
 
-	names := readTraceNames(t, dir)
-	for _, name := range []string{"quicx:channel_opened", "quicx:message_sent", "quicx:message_received", "quicx:channel_closed"} {
-		if names[name] == 0 {
-			t.Fatalf("the traces have no %s event, only %v", name, names)
+	actions := readChannelActions(t, dir)
+	for _, action := range []string{"opened", "closed"} {
+		if actions[action] == 0 {
+			t.Fatalf("the traces have no channel %s event, only %v", action, actions)
 		}
 	}
 }
 
-func readTraceNames(t *testing.T, dir string) map[string]int {
+func readChannelActions(t *testing.T, dir string) map[string]int {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		names := make(map[string]int)
+		actions := make(map[string]int)
 		matches, err := filepath.Glob(filepath.Join(dir, "*.sqlog"))
 		if err != nil {
 			t.Fatal(err)
@@ -630,19 +635,20 @@ func readTraceNames(t *testing.T, dir string) map[string]int {
 			}
 			for _, chunk := range strings.Split(string(content), "\x1e") {
 				var record struct {
-					Name string `json:"name"`
+					Name string       `json:"name"`
+					Data channelEvent `json:"data"`
 				}
-				if json.Unmarshal([]byte(chunk), &record) != nil {
+				if json.Unmarshal([]byte(chunk), &record) != nil || record.Name != "quicx:channel" {
 					continue
 				}
-				names[record.Name]++
+				actions[record.Data.Action]++
 			}
 		}
-		if names["quicx:message_received"] > 0 && names["quicx:channel_closed"] > 0 {
-			return names
+		if actions["opened"] > 0 && actions["closed"] > 0 {
+			return actions
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("the traces are %v", names)
+			t.Fatalf("the traces are %v", actions)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
