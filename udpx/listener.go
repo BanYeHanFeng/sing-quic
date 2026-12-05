@@ -146,7 +146,7 @@ func (l *Listener) handleHello(clientConnID connectionID, hello []byte, source n
 	if loaded && now.Sub(answer.at) < helloLifetime {
 		l.mu.Unlock()
 		if answer.packet != nil {
-			_, _ = l.socket.WriteTo(answer.packet, source)
+			_, _ = l.io.WritePackets([]udpio.Packet{{Data: answer.packet, Addr: source}})
 		}
 		return
 	}
@@ -207,7 +207,7 @@ func (l *Listener) completeHandshake(clientConnID connectionID, answer *helloAns
 		return
 	}
 	serverHello := bytes.Clone(handshake.hello())
-	_, err = l.socket.WriteTo(serverHello, source)
+	_, err = l.io.WritePackets([]udpio.Packet{{Data: serverHello, Addr: source}})
 	if err != nil {
 		c.close(err, false)
 		l.forgetHello(clientConnID, answer)

@@ -12,6 +12,9 @@ import (
 //
 // socket 不可写（接口消失、设备队列排空失败）时 raw.Write 会一直等在可写事件上，
 // 没有这个上限发送循环就再也回不来，连接既发不出包也走不到超时收尾。
+//
+// 批次写完必须把超时清掉：这个 socket 可能同时是监听 socket，残留的超时会让
+// 之后所有握手应答立刻以 i/o timeout 失败，监听器再也接受不了新连接。
 const writeStallTimeout = 2 * time.Second
 
 type Packet struct {
@@ -72,8 +75,12 @@ func (c *plainConn) ReadPacket(buffer []byte) (Packet, error) {
 }
 
 func (c *plainConn) WritePackets(packets []Packet) (int, error) {
+	if len(packets) == 0 {
+		return 0, nil
+	}
+	_ = c.SetWriteDeadline(time.Now().Add(writeStallTimeout))
+	defer func() { _ = c.SetWriteDeadline(time.Time{}) }()
 	for index, packet := range packets {
-		_ = c.SetWriteDeadline(time.Now().Add(writeStallTimeout))
 		_, err := c.WriteTo(packet.Data, packet.Addr)
 		if err != nil {
 			return index, wrapStall(err)

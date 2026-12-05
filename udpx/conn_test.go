@@ -284,6 +284,26 @@ func TestIdleTimeoutIsSentToThePeer(t *testing.T) {
 	waitGoroutines(t, baseline, 5*time.Second)
 }
 
+// 监听 socket 空闲超过写兜底超时之后，新连接的握手应答必须照常写得出去。
+func TestHelloAfterTheSocketWentIdle(t *testing.T) {
+	credential := NewCredential("password")
+	listenerConn := udpConn(t)
+	listener, peers := testListen(t, listenerConn, credential, Options{})
+	defer listener.Close()
+	first := testDial(t, testContext(t, 5*time.Second), udpConn(t), listenerConn.LocalAddr(), credential, Options{})
+	testAccept(t, testContext(t, 5*time.Second), peers)
+	stream, err := first.OpenStream(first.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = stream.Write(testPayload(1024)); err != nil {
+		t.Fatal(err)
+	}
+	_ = first.CloseWithError(nil)
+	time.Sleep(2100 * time.Millisecond)
+	testDial(t, testContext(t, 5*time.Second), udpConn(t), listenerConn.LocalAddr(), credential, Options{})
+}
+
 func TestSocketCloseEndsTheConnection(t *testing.T) {
 	credential := NewCredential("password")
 	listenerConn := udpConn(t)

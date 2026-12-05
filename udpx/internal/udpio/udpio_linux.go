@@ -209,6 +209,7 @@ func (c *batchedConn) send(data []byte, addr net.Addr, segmentSize int) error {
 	c.sendN, c.sendErr = 0, nil
 	_ = c.SetWriteDeadline(time.Now().Add(writeStallTimeout))
 	waitErr := c.raw.Write(c.writeFn)
+	_ = c.SetWriteDeadline(time.Time{})
 	written, sendErr := c.sendN, c.sendErr
 	c.sendBuf, c.sendOOB, c.sendAddr = nil, nil, nil
 	c.sendN, c.sendErr = 0, nil
