@@ -220,6 +220,47 @@ func TestStreamEndsWithAssociation(t *testing.T) {
 	}
 }
 
+// 连接正常收尾时流上的读写错误要能被上层认成关闭，同时保留原因；异常原因原样返回。
+func TestStreamEndError(t *testing.T) {
+	client, server, _ := testSetup(t, Options{}, Options{})
+	ctx := testContext(t, 10*time.Second)
+	stream, err := client.OpenStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = server.AcceptStream(ctx); err != nil {
+		t.Fatal(err)
+	}
+	client.close(errors.New("broken"), false)
+	if _, err = stream.Read(make([]byte, 1)); err == nil || err.Error() != "broken" {
+		t.Fatalf("read after an abnormal close returned %v", err)
+	}
+	if _, err = stream.Write([]byte("x")); err == nil || err.Error() != "broken" {
+		t.Fatalf("write after an abnormal close returned %v", err)
+	}
+}
+
+func TestStreamEndsAsClosedOnNormalClose(t *testing.T) {
+	for _, cause := range []error{ErrIdleTimeout, ErrProbeTimeout} {
+		client, server, _ := testSetup(t, Options{}, Options{})
+		ctx := testContext(t, 10*time.Second)
+		stream, err := client.OpenStream(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = server.AcceptStream(ctx); err != nil {
+			t.Fatal(err)
+		}
+		client.close(cause, false)
+		if _, err = stream.Read(make([]byte, 1)); !errors.Is(err, net.ErrClosed) || !errors.Is(err, cause) {
+			t.Fatalf("read after %v returned %v", cause, err)
+		}
+		if _, err = stream.Write([]byte("x")); !errors.Is(err, net.ErrClosed) || !errors.Is(err, cause) {
+			t.Fatalf("write after %v returned %v", cause, err)
+		}
+	}
+}
+
 func TestStreamResetByClose(t *testing.T) {
 	client, server, _ := testSetup(t, Options{}, Options{})
 	ctx := testContext(t, 10*time.Second)

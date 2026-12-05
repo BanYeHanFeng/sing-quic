@@ -28,6 +28,16 @@ func IsNormalClose(err error) bool {
 		errors.Is(err, ErrProbeTimeout)
 }
 
+// closeErrorOf 把正常结束的原因包成调用方认得出的关闭错误，异常原因原样返回：
+// 上层按 net.ErrClosed 判断连接是不是正常收尾，idle 与 probe timeout 这类正常收尾
+// 不包一层就会被当成故障刷日志。
+func closeErrorOf(cause error) error {
+	if IsNormalClose(cause) {
+		return E.Errors(net.ErrClosed, cause)
+	}
+	return cause
+}
+
 const (
 	maxPacketSize = 1452
 

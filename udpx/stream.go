@@ -121,7 +121,7 @@ func (s *Stream) writeSome(p []byte) (int, error) {
 	c := s.conn
 	select {
 	case <-c.ctx.Done():
-		return 0, context.Cause(c.ctx)
+		return 0, s.endError()
 	case <-s.done:
 		return 0, s.endCause()
 	default:
@@ -161,7 +161,7 @@ func (s *Stream) waitSend() error {
 	case <-s.writeDeadline.Wait():
 		return os.ErrDeadlineExceeded
 	case <-s.conn.ctx.Done():
-		return context.Cause(s.conn.ctx)
+		return s.endError()
 	}
 }
 
@@ -247,7 +247,7 @@ func (s *Stream) Read(p []byte) (int, error) {
 		case <-s.readDeadline.Wait():
 			return 0, os.ErrDeadlineExceeded
 		case <-s.conn.ctx.Done():
-			return 0, context.Cause(s.conn.ctx)
+			return 0, s.endError()
 		}
 	}
 }
@@ -264,8 +264,13 @@ func (s *Stream) end(cause error) {
 	s.signalRecv()
 }
 
+// endError 返回连接结束给流带来的错误：正常收尾的原因包成关闭错误，异常原因原样返回。
+func (s *Stream) endError() error {
+	return closeErrorOf(context.Cause(s.conn.ctx))
+}
+
 func (s *Stream) endCause() error {
-	return s.endErr
+	return closeErrorOf(s.endErr)
 }
 
 func (s *Stream) discardUnread() {
