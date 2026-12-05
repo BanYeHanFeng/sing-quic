@@ -204,6 +204,56 @@ func TestPathFailureMigrates(t *testing.T) {
 	}
 }
 
+// 网络接口变化时上层直接关掉会话 socket：读循环不能把它当成连接结束，流必须换到新 socket 继续收发。
+func TestSocketCloseMigrates(t *testing.T) {
+	credential := NewCredential("password")
+	listenerConn := udpConn(t)
+	listener, peers := testListen(t, listenerConn, credential, Options{MTU: mtuIPv4})
+	defer listener.Close()
+	ctx := testContext(t, 20*time.Second)
+	socket := udpConn(t)
+	migrated := udpConn(t)
+	client := testDial(t, ctx, socket, listenerConn.LocalAddr(), credential, Options{
+		MTU: mtuIPv4,
+		NewPath: func() (net.PacketConn, net.Addr, error) {
+			return migrated, listenerConn.LocalAddr(), nil
+		},
+	})
+	server := testAccept(t, ctx, peers)
+	stream, err := client.OpenStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted, err := server.AcceptStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := testPayload(4096)
+	_, err = stream.Write(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readAll(t, accepted, len(payload))
+
+	_ = socket.Close()
+	waitPath(t, client.Conn, migrated)
+
+	afterMigration := testPayload(8192)
+	_, err = stream.Write(afterMigration)
+	if err != nil {
+		t.Fatalf("write after migration: %v", err)
+	}
+	readAll(t, accepted, len(afterMigration))
+	_, err = accepted.Write(payload)
+	if err != nil {
+		t.Fatalf("the server could not write after migration: %v", err)
+	}
+	readAll(t, stream, len(payload))
+	if server.RemoteAddr().String() != migrated.LocalAddr().String() {
+		t.Fatalf("the server still sends to %v", server.RemoteAddr())
+	}
+}
+
 func TestRepathUnderLoad(t *testing.T) {
 	client, server, listener, repath := testSetupRepath(t, Options{}, Options{})
 	defer listener.Close()

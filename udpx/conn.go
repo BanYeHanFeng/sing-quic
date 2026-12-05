@@ -98,6 +98,8 @@ type Conn struct {
 	pathMu sync.Mutex // 换路径与写批次互斥
 	path   atomic.Pointer[connPath]
 
+	recoverMu sync.Mutex // 换路径的请求串行化：只有第一个请求者真正换路径
+
 	options   Options
 	logger    logger.Logger
 	logTag    string
@@ -457,6 +459,8 @@ func exchangeHello(ctx context.Context, socket net.PacketConn, remote net.Addr, 
 
 // recvLoop 始终读当前路径的 socket：换路径时被换下来的 socket 随即关闭，
 // 读失败的循环换到新 socket 继续，路径已经变了时读到的包直接丢弃。
+// socket 被外部关掉（网络接口变化时上层会关掉会话 socket）时向 NewPath 要一条新 socket 接着读，
+// 读侧和写侧对路径失效的处理这才一致；没有 NewPath 的连接照旧就此结束。
 func (c *Conn) recvLoop() {
 	buffer := make([]byte, maxReceiveSize)
 	for {
@@ -467,8 +471,10 @@ func (c *Conn) recvLoop() {
 				return
 			}
 			if isClosed(err) && c.path.Load() == current {
-				c.close(net.ErrClosed, false)
-				return
+				if c.options.NewPath == nil || !c.recoverPath(current) {
+					c.close(net.ErrClosed, false)
+					return
+				}
 			}
 			continue
 		}
