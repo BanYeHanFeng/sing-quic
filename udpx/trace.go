@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -51,6 +53,7 @@ type tracer struct {
 	start   time.Time
 	path    string
 	quota   *traceQuota
+	logger  logger.Logger
 
 	mu      sync.Mutex
 	events  chan traceEvent
@@ -60,7 +63,7 @@ type tracer struct {
 }
 
 func newTracer(dir string, vantage string, groupID connectionID, capacity int, log logger.Logger) *tracer {
-	t := &tracer{}
+	t := &tracer{logger: log}
 	if dir == "" {
 		return t
 	}
@@ -118,82 +121,36 @@ func (t *tracer) close() {
 	<-t.done
 }
 
-func (t *tracer) run(file *os.File, vantage string, groupID connectionID) {
-	writer := bufio.NewWriterSize(file, 64<<10)
-	written, ok := t.writeHeader(writer, vantage, groupID)
-	if ok {
-		written += t.writeEvents(writer)
+func (t *tracer) run(file io.WriteCloser, vantage string, groupID connectionID) {
+	sink := traceSink{tracer: t, writer: bufio.NewWriterSize(file, 64<<10)}
+	if sink.writeHeader(vantage, groupID) {
+		sink.writeEvents()
 	}
-	_ = writer.Flush()
+	sink.flush()
 	_ = file.Close()
-	if ok {
-		t.quota.release(t.path, int64(written))
-	} else {
+	if sink.written == 0 {
 		_ = os.Remove(t.path)
+	} else {
+		t.quota.release(t.path, int64(sink.written))
 	}
 	close(t.done)
 }
 
-// writeEvents 消费队列并返回写下的字节数，配额不够的事件只计数不落盘。
-func (t *tracer) writeEvents(writer *bufio.Writer) int {
-	written := 0
-	writtenEvents := 0
-	dropped := 0
-	truncated := false
-	flushed := time.Now()
-	for event := range t.events {
-		line, err := json.Marshal(traceRecord{
-			Time: traceMillis(event.at),
-			Name: event.name,
-			Data: event.data,
-		})
-		if err != nil {
-			dropped++
-			continue
-		}
-		if !t.quota.reserve(int64(len(line)) + 2) {
-			truncated = true
-			dropped++
-			continue
-		}
-		written += t.writeLine(writer, line)
-		writtenEvents++
-		if time.Since(flushed) >= traceFlushInterval {
-			_ = writer.Flush()
-			flushed = time.Now()
-		}
-	}
-	t.mu.Lock()
-	dropped += t.dropped
-	t.mu.Unlock()
-	if dropped == 0 && !truncated {
-		return written
-	}
-	line, err := json.Marshal(traceRecord{
-		Time: traceMillis(time.Since(t.start)),
-		Name: "udpx:trace_closed",
-		Data: traceClosed{
-			Events:  writtenEvents,
-			Dropped: dropped,
-			Bytes:   written,
-		},
-	})
-	if err != nil {
-		return written
-	}
-	// 收尾记录很小，允许它超额写出，否则文件被截断时看不出原因。
-	t.quota.reserve(int64(len(line)) + 2)
-	return written + t.writeLine(writer, line)
+// traceSink 把一条条记录写进 qlog 文件并同步记账：每条记录写之前由调用方向配额预占它的字节，
+// 写盘失败或配额耗尽之后不再落盘，只计数。
+type traceSink struct {
+	tracer    *tracer
+	writer    *bufio.Writer
+	record    []byte
+	written   int   // 已经预占配额并写进文件的字节
+	events    int   // 已经写下的事件数
+	dropped   int   // 没有写下的事件数
+	truncated bool  // 配额耗尽过
+	failure   error // 第一个写盘错误
 }
 
-func (t *tracer) writeLine(writer *bufio.Writer, line []byte) int {
-	_, _ = writer.Write([]byte{traceRecordSeparator})
-	_, _ = writer.Write(line)
-	_, _ = writer.Write([]byte{'\n'})
-	return len(line) + 2
-}
-
-func (t *tracer) writeHeader(writer *bufio.Writer, vantage string, groupID connectionID) (int, bool) {
+// writeHeader 写文件头，文件头写不进去时这个文件没有用处。
+func (s *traceSink) writeHeader(vantage string, groupID connectionID) bool {
 	header := traceFileHeader{
 		FileSchema:          "urn:ietf:params:qlog:file:sequential",
 		SerializationFormat: "application/qlog+json-seq",
@@ -205,7 +162,7 @@ func (t *tracer) writeHeader(writer *bufio.Writer, vantage string, groupID conne
 				ReferenceTime: traceReferenceTime{
 					ClockType:     "monotonic",
 					Epoch:         "unknown",
-					WallClockTime: t.start.Format(time.RFC3339Nano),
+					WallClockTime: s.tracer.start.Format(time.RFC3339Nano),
 				},
 			},
 		},
@@ -214,12 +171,111 @@ func (t *tracer) writeHeader(writer *bufio.Writer, vantage string, groupID conne
 	}
 	line, err := json.Marshal(header)
 	if err != nil {
-		return 0, false
+		return false
 	}
-	if !t.quota.reserve(int64(len(line)) + 2) {
-		return 0, false
+	if !s.tracer.quota.reserve(int64(len(line)) + 2) {
+		s.exhausted()
+		return false
 	}
-	return t.writeLine(writer, line), true
+	return s.put(line)
+}
+
+// writeEvents 消费队列直到它关闭，配额不够或写盘失败的事件只计数不落盘。
+func (s *traceSink) writeEvents() {
+	flushed := time.Now()
+	for event := range s.tracer.events {
+		line, err := json.Marshal(traceRecord{
+			Time: traceMillis(event.at),
+			Name: event.name,
+			Data: event.data,
+		})
+		if err != nil {
+			s.dropped++
+			continue
+		}
+		if s.failure != nil {
+			s.dropped++
+			continue
+		}
+		if !s.tracer.quota.reserve(int64(len(line)) + 2) {
+			s.exhausted()
+			s.dropped++
+			continue
+		}
+		if !s.put(line) {
+			s.dropped++
+			continue
+		}
+		s.events++
+		if time.Since(flushed) >= traceFlushInterval {
+			s.flush()
+			flushed = time.Now()
+		}
+	}
+	s.tracer.mu.Lock()
+	s.dropped += s.tracer.dropped
+	s.tracer.mu.Unlock()
+	if s.dropped == 0 && !s.truncated {
+		return
+	}
+	line, err := json.Marshal(traceRecord{
+		Time: traceMillis(time.Since(s.tracer.start)),
+		Name: "udpx:trace_closed",
+		Data: traceClosed{
+			Events:  s.events,
+			Dropped: s.dropped,
+			Bytes:   s.written,
+		},
+	})
+	if err != nil {
+		return
+	}
+	s.tracer.quota.reserveOver(int64(len(line)) + 2)
+	s.put(line)
+}
+
+// put 写一条记录并记下它的字节，调用方已经为它预占了配额。
+// 写盘失败时退回这份配额并记下错误，之后的写入都不再尝试。
+func (s *traceSink) put(line []byte) bool {
+	if s.failure == nil {
+		s.record = append(append(append(s.record[:0], traceRecordSeparator), line...), '\n')
+		_, err := s.writer.Write(s.record)
+		if err == nil {
+			s.written += len(line) + 2
+			return true
+		}
+		s.fail(err)
+	}
+	s.tracer.quota.refund(int64(len(line) + 2))
+	return false
+}
+
+// flush 把缓冲落盘，失败时按没写出去的字节退回配额。
+func (s *traceSink) flush() {
+	if s.failure != nil {
+		return
+	}
+	if err := s.writer.Flush(); err != nil {
+		s.fail(err)
+	}
+}
+
+// fail 记下第一个写盘错误，退回缓冲里没能落盘的配额。
+func (s *traceSink) fail(err error) {
+	s.failure = err
+	buffered := s.writer.Buffered()
+	s.written -= buffered
+	s.tracer.quota.refund(int64(buffered))
+	s.tracer.logger.Debug("udpx: trace write failed: ", err, ", stopped at ", s.written, " bytes and ", s.events, " events")
+}
+
+// exhausted 记下配额耗尽，第一次时留下一条日志。
+func (s *traceSink) exhausted() {
+	if s.truncated {
+		return
+	}
+	s.truncated = true
+	s.tracer.logger.Debug("udpx: trace quota exhausted in ", s.tracer.quota.dir, " after ", s.written, " bytes and ", s.events, " events")
 }
 
 // traceQuota 是目录级的 qlog 配额：同一目录里所有文件合计不超过 limit 字节。
@@ -310,9 +366,10 @@ func (q *traceQuota) reserve(n int64) bool {
 		candidate := q.evictable[0]
 		q.evictable = q.evictable[1:]
 		err := os.Remove(candidate.path)
-		if err != nil {
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
+		// 文件已经不在了（被外部清掉）时同样要减掉占用，否则配额被永久缩小。
 		q.used -= candidate.size
 	}
 	if q.used+n > q.limit {
@@ -320,6 +377,20 @@ func (q *traceQuota) reserve(n int64) bool {
 	}
 	q.used += n
 	return true
+}
+
+// reserveOver 申请 n 字节配额，空间不够也照样记账：给必须写出来的收尾记录用。
+func (q *traceQuota) reserveOver(n int64) {
+	q.mu.Lock()
+	q.used += n
+	q.mu.Unlock()
+}
+
+// refund 退回预占了却没能写进文件的字节。
+func (q *traceQuota) refund(n int64) {
+	q.mu.Lock()
+	q.used -= n
+	q.mu.Unlock()
 }
 
 func (id connectionID) String() string {

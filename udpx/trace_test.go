@@ -10,6 +10,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/sagernet/sing/common/logger"
 )
 
 type tracedRecord struct {
@@ -293,6 +295,83 @@ func TestTraceQuotaSharedAcrossFiles(t *testing.T) {
 	}
 	if total > 1<<20+64<<10 {
 		t.Fatalf("the trace directory grew to %d bytes", total)
+	}
+}
+
+// 旧 trace 被外部删掉之后配额照常回收：占用不会因为删不掉而永久虚高，trace 不会被提前截断。
+func TestTraceQuotaRecoversWhenStaleFileIsGone(t *testing.T) {
+	dir := t.TempDir()
+	stale := filepath.Join(dir, "client-0000000000000000-20260101T000000.000000"+traceFileExt)
+	err := os.WriteFile(stale, make([]byte, 900<<10), 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Hour)
+	err = os.Chtimes(stale, old, old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	traceQuotaFor(dir, 1)
+	err = os.Remove(stale)
+	if err != nil {
+		t.Fatal(err)
+	}
+	traceTransfer(t, dir, 1, 8<<20)
+	files := traceFiles(t, dir)
+	if len(files) == 0 || len(files) > 2 {
+		t.Fatalf("the trace directory holds %v", files)
+	}
+	var total int64
+	for _, path := range files {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		total += info.Size()
+	}
+	if total > 1<<20+64<<10 {
+		t.Fatalf("the trace directory grew to %d bytes", total)
+	}
+	if total < 1<<20-128<<10 {
+		t.Fatalf("the trace directory stopped at %d bytes, the quota still counts the deleted file", total)
+	}
+}
+
+// failingFile 写什么都失败，模拟磁盘写满。
+type failingFile struct{}
+
+func (failingFile) Write(p []byte) (int, error) {
+	return 0, syscall.ENOSPC
+}
+
+func (failingFile) Close() error {
+	return nil
+}
+
+// 写盘失败时退回预占的配额，不让它在目录里虚高到永久写不下别的 trace。
+func TestTraceWriteFailureRefundsQuota(t *testing.T) {
+	dir := t.TempDir()
+	quota := traceQuotaFor(dir, 1)
+	tr := &tracer{
+		enabled: true,
+		start:   time.Now(),
+		path:    filepath.Join(dir, "client-0000000000000000-20260101T000000.000000"+traceFileExt),
+		quota:   quota,
+		logger:  logger.NOP(),
+		events:  make(chan traceEvent, 4),
+		done:    make(chan struct{}),
+	}
+	tr.events <- traceEvent{name: "transport:connection_started", data: traceConnectionStarted{Role: "client"}}
+	go tr.run(failingFile{}, "client", connectionID{})
+	tr.close()
+	quota.mu.Lock()
+	used := quota.used
+	quota.mu.Unlock()
+	if used != 0 {
+		t.Fatalf("the quota still counts %d bytes of a file that could not be written", used)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatalf("the trace directory holds %v: %v", entries, err)
 	}
 }
 

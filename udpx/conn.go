@@ -327,6 +327,7 @@ func Dial(ctx context.Context, socket net.PacketConn, remote net.Addr, credentia
 	if options.NewHandler == nil {
 		return nil, E.New("missing NewHandler")
 	}
+	options = options.withDefaults()
 	if _, loaded := ctx.Deadline(); !loaded {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, defaultHandshakeTimeout)
