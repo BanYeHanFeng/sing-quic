@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"testing"
+	"time"
 )
 
 func decodeFrames(payload []byte) ([]struct {
@@ -224,9 +225,11 @@ func TestOpenTampered(t *testing.T) {
 }
 
 func TestAckFrameRoundTrip(t *testing.T) {
-	original := ack{largest: 100, delay: 5 * 1000 * 1000, count: 2}
+	original := ack{largest: 100, delay: 5 * time.Millisecond, count: 4}
 	original.ranges[0] = pnRange{start: 90, end: 100}
-	original.ranges[1] = pnRange{start: 1, end: 4}
+	original.ranges[1] = pnRange{start: 88, end: 88}
+	original.ranges[2] = pnRange{start: 2, end: 4}
+	original.ranges[3] = pnRange{start: 0, end: 0}
 	parsed, err := parseAckFrame(original.appendTo(nil)[frameHeaderLen:])
 	if err != nil {
 		t.Fatal(err)
@@ -241,30 +244,82 @@ func TestAckFrameRoundTrip(t *testing.T) {
 	}
 }
 
+// 紧凑编码：只有一个区间的确认整帧 7 字节，每多一个区间再加两个变长整数。
+func TestAckFrameIsCompact(t *testing.T) {
+	single := ack{largest: 4, count: 1, ranges: [maxAckRanges]pnRange{{start: 1, end: 4}}}
+	if frame := single.appendTo(nil); len(frame) != frameHeaderLen+4 {
+		t.Fatalf("a single range acknowledgement takes %d bytes", len(frame))
+	}
+	pair := ack{largest: 9, count: 2, ranges: [maxAckRanges]pnRange{{start: 6, end: 9}, {start: 1, end: 4}}}
+	if frame := pair.appendTo(nil); len(frame) != frameHeaderLen+6 {
+		t.Fatalf("two ranges take %d bytes", len(frame))
+	}
+}
+
 func TestAckParseRejects(t *testing.T) {
-	header := func(count byte) []byte {
-		return append(make([]byte, ackFixedLen-1), count)
+	body := func(values ...uint64) []byte {
+		var encoded []byte
+		for _, value := range values {
+			encoded = appendVarint(encoded, value)
+		}
+		return encoded
 	}
-	rangeOf := func(start, end uint64) []byte {
-		return binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint64(nil, start), end)
-	}
-	for _, body := range [][]byte{
+	for _, encoded := range [][]byte{
 		nil,
-		make([]byte, ackFixedLen-1),
-		header(0),
-		header(maxAckRanges + 1),
-		append(header(1), make([]byte, 15)...),
-		append(header(1), rangeOf(9, 1)...),
-		append(header(2), append(rangeOf(1, 4), rangeOf(6, 9)...)[:16+15]...),
+		body(9),
+		body(9, 0),
+		body(9, 0, 0),
+		body(9, 0, maxAckRanges, 1),
+		body(9, 0, 0, 0),
+		body(9, 0, 0, 11),
+		body(9, uint64(ackDelayLimit/time.Microsecond)+1, 0, 1),
+		body(9, 0, 1, 4),
+		body(9, 0, 1, 4, 1),
+		body(9, 0, 1, 4, 5, 1),
+		body(9, 0, 1, 4, 1, 4),
+		body(9, 0, 1, 4, 1, 5),
 	} {
-		if _, err := parseAckFrame(body); err == nil {
-			t.Fatalf("parsed an acknowledgement of %d bytes", len(body))
+		if _, err := parseAckFrame(encoded); err == nil {
+			t.Fatalf("parsed an acknowledgement of %d bytes: %v", len(encoded), encoded)
 		}
 	}
 }
 
+// 随机收包序列打出的 ACK 帧，编码再解析必须还原出同样的区间。
+func FuzzAckRoundTrip(f *testing.F) {
+	f.Add(uint64(0x5555), uint64(64))
+	f.Add(uint64(1), uint64(3))
+	f.Fuzz(func(t *testing.T, pattern uint64, packets uint64) {
+		now := time.Now()
+		var ranges pnRanges
+		for pn := uint64(0); pn < packets && pn < 1024; pn++ {
+			if pattern>>(pn%64)&1 == 1 {
+				ranges.add(pn, now)
+			}
+		}
+		scheduler := ackScheduler{ranges: ranges, largestAt: now, pending: true}
+		frame := scheduler.pack(now, time.Second)
+		if frame == nil {
+			return
+		}
+		parsed, err := parseAckFrame(frame[frameHeaderLen:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if parsed.count != len(ranges.ranges) || parsed.largest != ranges.ranges[0].end {
+			t.Fatalf("parsed %d ranges up to %d, packed %d up to %d",
+				parsed.count, parsed.largest, len(ranges.ranges), ranges.ranges[0].end)
+		}
+		for index := range parsed.count {
+			if parsed.ranges[index] != ranges.ranges[index].pnRange {
+				t.Fatalf("range %d changed", index)
+			}
+		}
+	})
+}
+
 func FuzzParseAck(f *testing.F) {
-	f.Add(append(make([]byte, ackFixedLen-1), 1))
+	f.Add(appendVarint(appendVarint(appendVarint(appendVarint(nil, 9), 0), 0), 4))
 	f.Add(ack{largest: 9, delay: 1000, count: 2, ranges: [maxAckRanges]pnRange{{start: 6, end: 9}, {start: 1, end: 4}}}.appendTo(nil)[frameHeaderLen:])
 	f.Fuzz(func(t *testing.T, body []byte) {
 		parsed, err := parseAckFrame(body)
@@ -277,6 +332,9 @@ func FuzzParseAck(f *testing.F) {
 		for index := range parsed.count {
 			if parsed.ranges[index].start > parsed.ranges[index].end {
 				t.Fatal("an empty range was parsed")
+			}
+			if index > 0 && parsed.ranges[index].end >= parsed.ranges[index-1].start {
+				t.Fatal("overlapping ranges were parsed")
 			}
 		}
 	})

@@ -636,19 +636,14 @@ func traceFrameOf(payload []byte) traceFrame {
 
 func traceAckFrame(body []byte) traceFrame {
 	frame := traceFrame{FrameType: "ack", Length: len(body)}
-	if len(body) < ackFixedLen {
+	parsed, err := parseAckFrame(body)
+	if err != nil {
 		return frame
 	}
-	frame.AckDelay = traceMillis(time.Duration(binary.BigEndian.Uint16(body[8:])) * time.Microsecond)
-	count := int(body[ackFixedLen-1])
-	if count == 0 || len(body) < ackFixedLen+count*16 {
-		return frame
-	}
-	frame.AckRanges = make([][2]uint64, 0, count)
-	for index := range count {
-		start := binary.BigEndian.Uint64(body[ackFixedLen+index*16:])
-		end := binary.BigEndian.Uint64(body[ackFixedLen+index*16+8:])
-		frame.AckRanges = append(frame.AckRanges, [2]uint64{start, end})
+	frame.AckDelay = traceMillis(parsed.delay)
+	frame.AckRanges = make([][2]uint64, 0, parsed.count)
+	for index := range parsed.count {
+		frame.AckRanges = append(frame.AckRanges, [2]uint64{parsed.ranges[index].start, parsed.ranges[index].end})
 	}
 	return frame
 }

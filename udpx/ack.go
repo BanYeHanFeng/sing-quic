@@ -24,9 +24,8 @@ const (
 
 	maxAckDelay = 25 * time.Millisecond
 
+	// ackDelayLimit 是 ACK 帧里报告的延迟上限，编码与解析都以它为界。
 	ackDelayLimit = math.MaxUint16 * time.Microsecond
-
-	ackFixedLen = 8 + 2 + 1
 
 	timerGranularity = time.Millisecond
 
@@ -127,43 +126,113 @@ type ack struct {
 	count   int
 }
 
+// appendVarint 追加一个 QUIC 式的变长整数：最高两位表示长度，其余位大端存放。
+func appendVarint(dst []byte, value uint64) []byte {
+	switch {
+	case value <= 0x3f:
+		return append(dst, byte(value))
+	case value <= 0x3fff:
+		return append(dst, byte(value>>8)|0x40, byte(value))
+	case value <= 0x3fffffff:
+		return append(dst, byte(value>>24)|0x80, byte(value>>16), byte(value>>8), byte(value))
+	default:
+		return append(dst, byte(value>>56)|0xc0, byte(value>>48), byte(value>>40), byte(value>>32),
+			byte(value>>24), byte(value>>16), byte(value>>8), byte(value))
+	}
+}
+
+// parseVarint 读出一个变长整数，返回它的值与占用的字节数。
+func parseVarint(src []byte) (uint64, int, error) {
+	if len(src) == 0 {
+		return 0, 0, errShortFrame
+	}
+	length := 1 << (src[0] >> 6)
+	if len(src) < length {
+		return 0, 0, errShortFrame
+	}
+	value := uint64(src[0] & 0x3f)
+	for _, b := range src[1:length] {
+		value = value<<8 | uint64(b)
+	}
+	return value, length, nil
+}
+
+// parseAckFrame 读出对端的确认。区间按包号从大到小排列，帧体是
+// largest、延迟（微秒）、除首个区间外的区间数、首个区间的长度，
+// 之后每个区间是它与前一个区间之间空出的包数减一、区间长度减一。
 func parseAckFrame(body []byte) (ack, error) {
-	if len(body) < ackFixedLen {
-		return ack{}, errShortFrame
+	largest, offset, err := parseVarint(body)
+	if err != nil {
+		return ack{}, err
 	}
-	count := int(body[ackFixedLen-1])
-	if count == 0 || count > maxAckRanges {
-		return ack{}, E.New("acknowledgement of ", count, " ranges")
+	delay, n, err := parseVarint(body[offset:])
+	if err != nil {
+		return ack{}, err
 	}
-	if len(body) < ackFixedLen+count*16 {
-		return ack{}, errShortFrame
+	offset += n
+	if delay > uint64(ackDelayLimit/time.Microsecond) {
+		return ack{}, E.New("acknowledgement delay of ", delay, " microseconds")
+	}
+	count, n, err := parseVarint(body[offset:])
+	if err != nil {
+		return ack{}, err
+	}
+	offset += n
+	if count >= maxAckRanges {
+		return ack{}, E.New("acknowledgement of ", count+1, " ranges")
+	}
+	first, n, err := parseVarint(body[offset:])
+	if err != nil {
+		return ack{}, err
+	}
+	offset += n
+	if first == 0 || first-1 > largest {
+		return ack{}, E.New("first acknowledged range of ", first, " packets below ", largest)
 	}
 	var result ack
-	result.largest = binary.BigEndian.Uint64(body)
-	result.delay = time.Duration(binary.BigEndian.Uint16(body[8:])) * time.Microsecond
-	result.count = count
-	for index := range count {
-		start := binary.BigEndian.Uint64(body[ackFixedLen+index*16:])
-		end := binary.BigEndian.Uint64(body[ackFixedLen+index*16+8:])
-		if start > end {
-			return ack{}, E.New("acknowledged range of ", start, " above ", end)
+	result.largest = largest
+	result.delay = time.Duration(delay) * time.Microsecond
+	result.count = int(count) + 1
+	result.ranges[0] = pnRange{start: largest - (first - 1), end: largest}
+	for index := 1; index < result.count; index++ {
+		gap, n, err := parseVarint(body[offset:])
+		if err != nil {
+			return ack{}, err
 		}
-		result.ranges[index] = pnRange{start: start, end: end}
+		offset += n
+		size, n, err := parseVarint(body[offset:])
+		if err != nil {
+			return ack{}, err
+		}
+		offset += n
+		previous := result.ranges[index-1]
+		if gap+2 > previous.start {
+			return ack{}, E.New("acknowledged range ", index, " is below the first packet")
+		}
+		end := previous.start - gap - 2
+		if size > end {
+			return ack{}, E.New("acknowledged range ", index, " of ", size+1, " packets ends below the first packet")
+		}
+		result.ranges[index] = pnRange{start: end - size, end: end}
 	}
 	return result, nil
 }
 
+// appendTo 是 parseAckFrame 的逆运算：典型的一帧只有二三十字节，
+// 区间再多也是每个区间两个变长整数。至少要有一个区间，区间按包号从大到小排列且互不相邻。
 func (a ack) appendTo(dst []byte) []byte {
-	bodyLen := ackFixedLen + a.count*16
-	dst = append(dst, frameTypeAck, byte(bodyLen>>8), byte(bodyLen))
-	dst = binary.BigEndian.AppendUint64(dst, a.largest)
-	delay := min(a.delay, ackDelayLimit)
-	dst = binary.BigEndian.AppendUint16(dst, uint16(delay/time.Microsecond))
-	dst = append(dst, byte(a.count))
-	for index := range a.count {
-		dst = binary.BigEndian.AppendUint64(dst, a.ranges[index].start)
-		dst = binary.BigEndian.AppendUint64(dst, a.ranges[index].end)
+	start := len(dst)
+	dst = append(dst, frameTypeAck, 0, 0)
+	dst = appendVarint(dst, a.largest)
+	dst = appendVarint(dst, uint64(min(a.delay, ackDelayLimit)/time.Microsecond))
+	dst = appendVarint(dst, uint64(a.count-1))
+	dst = appendVarint(dst, a.ranges[0].end-a.ranges[0].start+1)
+	for index := 1; index < a.count; index++ {
+		previous, current := a.ranges[index-1], a.ranges[index]
+		dst = appendVarint(dst, previous.start-current.end-2)
+		dst = appendVarint(dst, current.end-current.start)
 	}
+	binary.BigEndian.PutUint16(dst[start+1:], uint16(len(dst)-start-frameHeaderLen))
 	return dst
 }
 

@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	version = 9
+	version = 10
 
 	randomLen = 16
 
