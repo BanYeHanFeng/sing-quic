@@ -291,6 +291,82 @@ func TestAckParseClampsOversizedDelay(t *testing.T) {
 	}
 }
 
+// 长时间没有新包落入的确认区间必须退役：它们对应的包早已被对端判丢，
+// 继续报告只会让每一帧 ACK 都拖着填不上的洞。
+func TestAckRangesRetire(t *testing.T) {
+	now := time.Now()
+	var scheduler ackScheduler
+	for _, packetNumber := range []uint64{0, 1, 2, 10, 11, 12} {
+		scheduler.received(packetNumber, now)
+	}
+	first, err := parseAckFrame(scheduler.pack(now, 100*time.Millisecond)[frameHeaderLen:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.count != 2 {
+		t.Fatalf("%d ranges before the lifetime expired", first.count)
+	}
+	later := now.Add(200 * time.Millisecond)
+	scheduler.received(20, later)
+	second, err := parseAckFrame(scheduler.pack(later, 100*time.Millisecond)[frameHeaderLen:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.count != 1 || second.largest != 20 {
+		t.Fatalf("%d ranges up to %d after the lifetime expired", second.count, second.largest)
+	}
+}
+
+// 区间寿命跟着路径走：低延迟链路按 PTO 退役，不再固定挂一秒。
+func TestAckRangeLifetimeFollowsThePath(t *testing.T) {
+	s := &sender{}
+	s.rtt.sampled = true
+	s.rtt.smoothed = 3 * time.Millisecond
+	s.rtt.rttvar = 1500 * time.Microsecond
+	lifetime := s.ackRangeLifetime()
+	if lifetime >= time.Second {
+		t.Fatalf("a low latency path keeps ranges for %v", lifetime)
+	}
+	if lifetime < 3*time.Millisecond {
+		t.Fatalf("ranges retire before a single round trip: %v", lifetime)
+	}
+}
+
+// 20ms RTT、每 100 个包丢一个的链路上，确认区间不该随时间堆积：
+// 堆积出来的洞对端早就判丢了，只会让每帧 ACK 白白变长。
+func TestAckRangesDoNotPileUp(t *testing.T) {
+	s := &sender{}
+	s.rtt.sampled = true
+	s.rtt.smoothed = 20 * time.Millisecond
+	s.rtt.rttvar = 2 * time.Millisecond
+	lifetime := s.ackRangeLifetime()
+	start := time.Now()
+	var scheduler ackScheduler
+	var totalRanges, frames int
+	for step := range 2000 {
+		now := start.Add(time.Duration(step) * time.Millisecond)
+		if step%100 != 99 {
+			scheduler.received(uint64(step), now)
+		}
+		frame := scheduler.pack(now, lifetime)
+		if frame == nil {
+			continue
+		}
+		parsed, err := parseAckFrame(frame[frameHeaderLen:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		totalRanges += parsed.count
+		frames++
+	}
+	if frames == 0 {
+		t.Fatal("no acknowledgement was packed")
+	}
+	if average := float64(totalRanges) / float64(frames); average > 4 {
+		t.Fatalf("%.2f ranges per acknowledgement pile up", average)
+	}
+}
+
 func TestAckParseRejects(t *testing.T) {
 	body := func(values ...uint64) []byte {
 		var encoded []byte

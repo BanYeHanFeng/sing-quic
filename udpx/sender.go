@@ -302,10 +302,13 @@ func (s *sender) ptoDeadline() time.Time {
 	return deadline
 }
 
-// ackRangeLifetime 让确认区间至少活过发送方判定丢包的时间尺度：低于 4 倍平滑 RTT
+// ackRangeLifetime 让确认区间至少活过发送方判定丢包的时间尺度：低于 3 个 PTO
 // 的区间仍可能对应对端的在途包，过早遗忘会让它多一次无谓的重传。
+// 固定的一秒下限会让低延迟链路的每一帧 ACK 都拖着十几个永远填不上的洞，
+// 而 PTO 已经跟着 RTT 走，足够覆盖对端按时间阈值判丢所需的量级。
+// 突发延迟把判丢阈值拉长时按 lossDelay 兜底，避免区间比对端的重传更早消失。
 func (s *sender) ackRangeLifetime() time.Duration {
-	return max(ackRangeLifetime, 4*s.rtt.smoothed)
+	return max(3*s.rtt.pto(), lossDelay(s.rtt))
 }
 
 // nextDeadline 下一次需要醒来的时刻：定时器，加上“现在就能发”时的 pacing 等待。

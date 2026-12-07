@@ -15,11 +15,6 @@ const (
 
 	ackThreshold = 4
 
-	// ackRangeLifetime 是确认区间在列表里的最短寿命：比它更久没有新包落入的区间
-	// 已经不可能再被发送方当作在途包（发送方按时间阈值判丢只需要一个 RTT 量级），
-	// 继续报告只会让每一帧 ACK 都带上永远填不上的空洞。
-	ackRangeLifetime = time.Second
-
 	minAckDelay = 4 * time.Millisecond
 
 	maxAckDelay = 25 * time.Millisecond
