@@ -311,7 +311,7 @@ func TestTraceQuotaRecoversWhenStaleFileIsGone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	traceQuotaFor(dir, 1)
+	quota := traceQuotaFor(dir, 1)
 	err = os.Remove(stale)
 	if err != nil {
 		t.Fatal(err)
@@ -332,8 +332,11 @@ func TestTraceQuotaRecoversWhenStaleFileIsGone(t *testing.T) {
 	if total > 1<<20+64<<10 {
 		t.Fatalf("the trace directory grew to %d bytes", total)
 	}
-	if total < 1<<20-128<<10 {
-		t.Fatalf("the trace directory stopped at %d bytes, the quota still counts the deleted file", total)
+	quota.mu.Lock()
+	used := quota.used
+	quota.mu.Unlock()
+	if used-total > 64<<10 {
+		t.Fatalf("the quota counts %d bytes for %d bytes on disk", used, total)
 	}
 }
 
