@@ -256,6 +256,41 @@ func TestAckFrameIsCompact(t *testing.T) {
 	}
 }
 
+// 发送循环取到的时间可能早于收包线程刚更新的 largestAt，延迟于是为负。
+// 负延迟编码成变长整数会溢出成天文数字，对端按协议错误关掉整条连接。
+func TestAckDelayIsNeverNegative(t *testing.T) {
+	now := time.Now()
+	var ranges pnRanges
+	ranges.add(1, now)
+	scheduler := ackScheduler{ranges: ranges, largestAt: now, pending: true}
+	frame := scheduler.pack(now.Add(-10*time.Microsecond), time.Second)
+	if frame == nil {
+		t.Fatal("no acknowledgement was packed")
+	}
+	parsed, err := parseAckFrame(frame[frameHeaderLen:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed.delay != 0 {
+		t.Fatalf("a negative delay was packed as %v", parsed.delay)
+	}
+}
+
+// 延迟只是给 RTT 采样用的提示，超过上限时夹紧即可，不必让连接作废。
+func TestAckParseClampsOversizedDelay(t *testing.T) {
+	var body []byte
+	for _, value := range []uint64{9, uint64(ackDelayLimit/time.Microsecond) + 1, 0, 1} {
+		body = appendVarint(body, value)
+	}
+	parsed, err := parseAckFrame(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed.delay != ackDelayLimit {
+		t.Fatalf("an oversized delay was parsed as %v", parsed.delay)
+	}
+}
+
 func TestAckParseRejects(t *testing.T) {
 	body := func(values ...uint64) []byte {
 		var encoded []byte
@@ -272,7 +307,6 @@ func TestAckParseRejects(t *testing.T) {
 		body(9, 0, maxAckRanges, 1),
 		body(9, 0, 0, 0),
 		body(9, 0, 0, 11),
-		body(9, uint64(ackDelayLimit/time.Microsecond)+1, 0, 1),
 		body(9, 0, 1, 4),
 		body(9, 0, 1, 4, 1),
 		body(9, 0, 1, 4, 5, 1),

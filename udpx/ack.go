@@ -171,7 +171,9 @@ func parseAckFrame(body []byte) (ack, error) {
 	}
 	offset += n
 	if delay > uint64(ackDelayLimit/time.Microsecond) {
-		return ack{}, E.New("acknowledgement delay of ", delay, " microseconds")
+		// 延迟只是给 RTT 采样用的提示，取值再离谱也不该让整条连接作废：
+		// 夹到上限后交给采样器自己再夹一次。
+		delay = uint64(ackDelayLimit / time.Microsecond)
 	}
 	count, n, err := parseVarint(body[offset:])
 	if err != nil {
@@ -224,7 +226,7 @@ func (a ack) appendTo(dst []byte) []byte {
 	start := len(dst)
 	dst = append(dst, frameTypeAck, 0, 0)
 	dst = appendVarint(dst, a.largest)
-	dst = appendVarint(dst, uint64(min(a.delay, ackDelayLimit)/time.Microsecond))
+	dst = appendVarint(dst, uint64(min(max(a.delay, 0), ackDelayLimit)/time.Microsecond))
 	dst = appendVarint(dst, uint64(a.count-1))
 	dst = appendVarint(dst, a.ranges[0].end-a.ranges[0].start+1)
 	for index := 1; index < a.count; index++ {
@@ -269,7 +271,7 @@ func (s *ackScheduler) pack(now time.Time, lifetime time.Duration) []byte {
 	for index := range packed.count {
 		packed.ranges[index] = s.ranges.ranges[index].pnRange
 	}
-	packed.delay = now.Sub(s.largestAt)
+	packed.delay = max(now.Sub(s.largestAt), 0)
 	s.pending = false
 	s.elicited = 0
 	return packed.appendTo(nil)
