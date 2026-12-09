@@ -85,6 +85,13 @@ type sender struct {
 	probeSince time.Time
 	lastSentAt time.Time
 
+	// 乱序阈值跟着路径上观察到的虚假丢包翻倍：spurious 记着最近判丢的包号，
+	// 它们之后又被确认就说明判丢是乱序造成的。
+	reorderShift uint8
+	spurious     [spuriousWindow]uint64
+	spuriousLen  int
+	spuriousNext int
+
 	idleAt      time.Time
 	keepAliveAt time.Time
 
@@ -123,6 +130,9 @@ func (s *sender) resetPath(remote net.Addr) {
 	}
 	s.probes = 0
 	s.probeSince = time.Time{}
+	s.reorderShift = 0
+	s.spuriousLen = 0
+	s.spuriousNext = 0
 	s.mtu = mtuState{}
 	s.mtu.init(initialMTU(s.conn.options.MTU), s.conn.options.MTU, remote, s.loadMTU(remote))
 	s.rtt = rttEstimator{}

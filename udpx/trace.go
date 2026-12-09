@@ -519,6 +519,7 @@ type traceMetrics struct {
 	PacketsInFlight      int     `json:"packets_in_flight,omitempty"`
 	PTO                  float64 `json:"pto,omitempty"`
 	ProbeCount           int     `json:"probe_count,omitempty"`
+	ReorderThreshold     uint64  `json:"reorder_threshold,omitempty"`
 	BandwidthEstimate    uint64  `json:"bandwidth_estimate,omitempty"`
 	PacingRate           uint64  `json:"pacing_rate,omitempty"`
 	MaxAckHeight         uint64  `json:"max_ack_height,omitempty"`

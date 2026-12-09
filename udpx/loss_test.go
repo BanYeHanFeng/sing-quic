@@ -552,3 +552,34 @@ func TestSilentPeerEndsTheConnection(t *testing.T) {
 	}
 	_ = server.CloseWithError(nil)
 }
+
+// 乱序阈值跟着虚假丢包翻倍：被判丢的包之后又被确认，说明那次判丢是乱序造成的。
+func TestReorderThresholdGrowsWithSpuriousLosses(t *testing.T) {
+	var s sender
+	if threshold := s.reorderThreshold(); threshold != packetThreshold {
+		t.Fatalf("the threshold started at %d", threshold)
+	}
+	s.noteLost(10)
+	s.noteAcked([]pnRange{{start: 0, end: 9}})
+	if threshold := s.reorderThreshold(); threshold != packetThreshold {
+		t.Fatalf("a real loss moved the threshold to %d", threshold)
+	}
+	s.noteAcked([]pnRange{{start: 10, end: 12}})
+	if threshold := s.reorderThreshold(); threshold != packetThreshold<<1 {
+		t.Fatalf("a spurious loss moved the threshold to %d", threshold)
+	}
+	for range 10 {
+		s.noteLost(20)
+		s.noteAcked([]pnRange{{start: 20, end: 20}})
+	}
+	if threshold := s.reorderThreshold(); threshold != packetThreshold<<maxReorderShift {
+		t.Fatalf("the threshold grew to %d", threshold)
+	}
+	packet := &sentPacket{packetNumber: 5, sentAt: time.Now()}
+	if trigger := lostTrigger(packet, time.Now(), 8, time.Hour, false, s.reorderThreshold()); trigger != "" {
+		t.Fatalf("a packet three behind the largest acknowledged was declared lost by %s", trigger)
+	}
+	if trigger := lostTrigger(packet, time.Now(), 8, time.Hour, false, packetThreshold); trigger != "reordering_threshold" {
+		t.Fatalf("the base threshold declared it %q", trigger)
+	}
+}

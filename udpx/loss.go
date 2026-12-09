@@ -12,6 +12,13 @@ const (
 
 	timeThreshold = 9.0 / 8.0
 
+	// maxReorderShift 是乱序阈值的最大倍数：阈值从 packetThreshold 起每观察到一次虚假丢包
+	// 翻一倍，翻到这个上限为止。阈值只增不减：乱序是路径特性，链路稳定下来之后由时间阈值兜底。
+	maxReorderShift = 4
+
+	// spuriousWindow 记着最近判丢的包号，用来认出之后又被确认的虚假丢包。
+	spuriousWindow = 32
+
 	maxSendBatch = 16
 
 	batchRoom = maxSendBatch * maxPacketSize
@@ -81,10 +88,10 @@ func (f *inFlight) ack(ranges []pnRange) []*sentPacket {
 	return acked
 }
 
-func (f *inFlight) lost(now time.Time, largestAcked uint64, lossDelay time.Duration, ackTruncated bool) []lostPacket {
+func (f *inFlight) lost(now time.Time, largestAcked uint64, lossDelay time.Duration, ackTruncated bool, threshold uint64) []lostPacket {
 	var lost []lostPacket
 	for _, packet := range f.packets {
-		trigger := lostTrigger(packet, now, largestAcked, lossDelay, ackTruncated)
+		trigger := lostTrigger(packet, now, largestAcked, lossDelay, ackTruncated, threshold)
 		if trigger == "" {
 			break
 		}
@@ -139,17 +146,47 @@ func coversPacketNumber(ranges []pnRange, packetNumber uint64) bool {
 	return false
 }
 
-func lostTrigger(packet *sentPacket, now time.Time, largestAcked uint64, lossDelay time.Duration, ackTruncated bool) string {
+func lostTrigger(packet *sentPacket, now time.Time, largestAcked uint64, lossDelay time.Duration, ackTruncated bool, threshold uint64) string {
 	if largestAcked < packet.packetNumber {
 		return ""
 	}
-	if !ackTruncated && largestAcked-packet.packetNumber >= packetThreshold {
+	if !ackTruncated && largestAcked-packet.packetNumber >= threshold {
 		return "reordering_threshold"
 	}
 	if now.Sub(packet.sentAt) >= lossDelay {
 		return "time_threshold"
 	}
 	return ""
+}
+
+// noteLost 记下刚判丢的包号：它之后要是又被确认，这次判丢就是乱序造成的。
+func (s *sender) noteLost(packetNumber uint64) {
+	s.spurious[s.spuriousNext] = packetNumber
+	s.spuriousNext = (s.spuriousNext + 1) % spuriousWindow
+	if s.spuriousLen < spuriousWindow {
+		s.spuriousLen++
+	}
+}
+
+// noteAcked 检查对端的确认有没有覆盖到判丢的包：覆盖到了说明那次判丢是乱序造成的，
+// 乱序阈值翻倍。真正丢掉的包不会再出现在确认里，阈值因此只跟得上路径的乱序程度。
+func (s *sender) noteAcked(ranges []pnRange) {
+	for index := 0; index < s.spuriousLen; index++ {
+		if !coversPacketNumber(ranges, s.spurious[index]) {
+			continue
+		}
+		s.spurious[index] = s.spurious[s.spuriousLen-1]
+		s.spuriousLen--
+		index--
+		if s.reorderShift < maxReorderShift {
+			s.reorderShift++
+		}
+	}
+}
+
+// reorderThreshold 是当前的乱序阈值：判丢的包号差达到它就算乱序丢包。
+func (s *sender) reorderThreshold() uint64 {
+	return packetThreshold << s.reorderShift
 }
 
 // batch 只在发送循环的两次 step 之间存活：step 里打包，write 里按 socket 的反馈记账。
@@ -192,6 +229,7 @@ func (s *sender) handleAck(acknowledgement ack, now time.Time) {
 	if acknowledgement.count == 0 {
 		return
 	}
+	s.noteAcked(acknowledgement.ranges[:acknowledgement.count])
 	s.mtuConfirmed(acknowledgement)
 	priorInFlight := s.inFlight.bytes
 	acked := s.inFlight.ack(acknowledgement.ranges[:acknowledgement.count])
@@ -212,10 +250,11 @@ func (s *sender) handleAck(acknowledgement ack, now time.Time) {
 	s.conn.smoothedRTT.Store(int64(s.rtt.smoothed))
 	s.probes = 0
 	s.probeSince = time.Time{}
-	lost := s.inFlight.lost(now, acknowledgement.largest, lossDelay(s.rtt), acknowledgement.count >= maxAckRanges)
+	lost := s.inFlight.lost(now, acknowledgement.largest, lossDelay(s.rtt), acknowledgement.count >= maxAckRanges, s.reorderThreshold())
 	lostInfo := make([]congestion.LostPacketInfo, 0, len(lost))
 	for _, entry := range lost {
 		packet := entry.packet
+		s.noteLost(packet.packetNumber)
 		s.conn.tracer.record("recovery:packet_lost", tracePacketLost{
 			Header:  tracePacketHeader{PacketType: "1RTT", PacketNumber: packet.packetNumber},
 			Trigger: entry.trigger,
@@ -256,6 +295,7 @@ func (s *sender) recordMetrics() {
 		PacketsInFlight:      s.inFlight.len(),
 		PTO:                  traceMillis(s.rtt.pto()),
 		ProbeCount:           s.probes,
+		ReorderThreshold:     s.reorderThreshold(),
 		BandwidthEstimate:    uint64(state.BandwidthEstimate),
 		PacingRate:           uint64(state.PacingRate),
 		MaxAckHeight:         uint64(state.MaxAckHeight),
