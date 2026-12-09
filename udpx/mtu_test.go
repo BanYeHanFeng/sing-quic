@@ -11,16 +11,99 @@ func TestMTUCacheRemembersPerAddress(t *testing.T) {
 	cache := NewMTUCache()
 	phone := &net.UDPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 1234}
 	moved := &net.UDPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 4321}
-	cache.store(phone, 0)
-	if remembered := cache.load(phone); remembered != 0 {
-		t.Fatalf("the smallest mtu was remembered as %d", remembered)
+	other := &net.UDPAddr{IP: net.IPv4(10, 0, 0, 2), Port: 1234}
+	if _, valid := cache.load(phone); valid {
+		t.Fatal("an unknown peer loaded a remembered mtu")
+	}
+	cache.store(phone, mtuMin)
+	if remembered, valid := cache.load(phone); !valid || remembered != mtuMin {
+		t.Fatalf("the smallest mtu was remembered as %d (valid %v)", remembered, valid)
 	}
 	cache.store(phone, 1352)
-	if remembered := cache.load(moved); remembered != 1352 {
-		t.Fatalf("the same address on another port loaded %d", remembered)
+	if remembered, valid := cache.load(moved); !valid || remembered != 1352 {
+		t.Fatalf("the same address on another port loaded %d (valid %v)", remembered, valid)
 	}
-	if remembered := cache.load(&net.UDPAddr{IP: net.IPv4(10, 0, 0, 2), Port: 1234}); remembered != 0 {
-		t.Fatalf("another peer loaded %d", remembered)
+	if _, valid := cache.load(other); valid {
+		t.Fatal("another peer loaded a remembered mtu")
+	}
+	cache.values[remoteHost(phone)] = mtuMemory{size: 1352, at: time.Now().Add(-mtuMemoryTTL - time.Second)}
+	if _, valid := cache.load(phone); valid {
+		t.Fatal("an expired memory was still loaded")
+	}
+}
+
+// 探测超时跟着 RTT 走：低延迟链路不等满固定的一秒，高延迟链路也不会把还活着的探测判死。
+func TestMTUProbeTimeoutFollowsThePath(t *testing.T) {
+	var s sender
+	if timeout := s.mtuProbeTimeout(); timeout != max(mtuProbeFloor, 2*s.rtt.pto()) {
+		t.Fatalf("a path without samples waits %v", timeout)
+	}
+	s.rtt.sample(20*time.Millisecond, 0)
+	if timeout := s.mtuProbeTimeout(); timeout != mtuProbeFloor {
+		t.Fatalf("a low latency path waits %v", timeout)
+	}
+	s.rtt.sample(400*time.Millisecond, 0)
+	if timeout := s.mtuProbeTimeout(); timeout < 2*400*time.Millisecond {
+		t.Fatalf("a high latency path waits %v", timeout)
+	}
+}
+
+// 记忆决定新会话从哪里开始探测：探到最小值的路径不再重走整条阶梯。
+func TestMTUMemoryDecidesWhereProbingStarts(t *testing.T) {
+	peer := &net.UDPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 1234}
+	cases := []struct {
+		name       string
+		remembered int
+		valid      bool
+		expected   int
+	}{
+		{name: "unknown path", expected: mtuIPv4},
+		{name: "expired memory", remembered: 1352, expected: mtuIPv4},
+		{name: "remembered above the floor", remembered: 1352, valid: true, expected: 1352},
+		{name: "remembered at the floor", remembered: mtuMin, valid: true, expected: 0},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			var state mtuState
+			state.init(mtuMin, 0, peer, testCase.remembered, testCase.valid)
+			candidate, loaded := state.next(state.size)
+			if testCase.expected == 0 {
+				if loaded {
+					t.Fatalf("a path remembered at the floor still probes %d", candidate)
+				}
+				return
+			}
+			if !loaded || candidate != testCase.expected {
+				t.Fatalf("probed %d (loaded %v), expected %d", candidate, loaded, testCase.expected)
+			}
+		})
+	}
+}
+
+// 阶梯走完也没探上去，这条路径按当前大小记账，下一条会话不必重走一遍。
+func TestMTUStopsProbingAfterReachingTheFloor(t *testing.T) {
+	credential := NewCredential("password")
+	listenerConn := udpConn(t)
+	listener, _ := testListen(t, listenerConn, credential, Options{MTU: mtuMin})
+	defer listener.Close()
+	link := newSimulatedLink(t, listenerConn.LocalAddr(), linkOptions{maxSize: mtuMin})
+	cache := NewMTUCache()
+	ctx := testContext(t, 20*time.Second)
+	client := testDial(t, ctx, udpConn(t), link.clientAddr(), credential, Options{MTUCache: cache})
+	defer client.CloseWithError(nil)
+	var (
+		remembered int
+		valid      bool
+	)
+	deadline := time.Now().Add(time.Duration(len(mtuCandidatesIPv4)) * mtuProbeFloor * 8)
+	for time.Now().Before(deadline) {
+		if remembered, valid = cache.load(link.clientAddr()); valid {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !valid || remembered != mtuMin {
+		t.Fatalf("the path was remembered as %d (valid %v) after probing the whole ladder", remembered, valid)
 	}
 }
 

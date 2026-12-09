@@ -142,6 +142,9 @@ func (c *Conn) refuse(sent []*sentPacket, written int, cause error) {
 	})
 	if probeRefused {
 		s.mtu.dropCandidate()
+		if s.mtu.exhausted() {
+			s.rememberMTU()
+		}
 	} else if !s.stepDown() {
 		c.sendMu.Unlock()
 		c.logDebug("mtu ", refused, " refused by the socket and no candidate is left")
@@ -338,7 +341,13 @@ func (s *sender) packProbe(now time.Time) {
 	payloadLen := candidate - headerLen - tagLen
 	probe := appendPaddingFrame(appendPingFrame(nil), payloadLen-frameHeaderLen-len(appendPingFrame(nil)))
 	packetNumber := s.packPacket(now, []outFrame{{payload: probe}})
-	s.mtu.start(candidate, packetNumber, now)
+	s.mtu.start(candidate, packetNumber, now, s.mtuProbeTimeout())
+}
+
+// mtuProbeTimeout 是一次探测等多久：两个 PTO 覆盖探测包与它引起的确认各丢一次的代价，
+// 比固定的一秒在高延迟链路上更可靠，在低延迟链路上更快。
+func (s *sender) mtuProbeTimeout() time.Duration {
+	return max(mtuProbeFloor, 2*s.rtt.pto())
 }
 
 func (s *sender) packPacket(now time.Time, frames []outFrame) uint64 {

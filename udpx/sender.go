@@ -101,7 +101,8 @@ type sender struct {
 
 func (s *sender) init(conn *Conn, mtu int) {
 	s.conn = conn
-	s.mtu.init(mtu, conn.options.MTU, conn.RemoteAddr(), s.loadMTU(conn.RemoteAddr()))
+	remembered, rememberedValid := s.loadMTU(conn.RemoteAddr())
+	s.mtu.init(mtu, conn.options.MTU, conn.RemoteAddr(), remembered, rememberedValid)
 	s.batch = newBatch()
 	s.cc = newCongestionController()
 	s.cc.SetMinRTTProvider(&s.rtt)
@@ -133,8 +134,9 @@ func (s *sender) resetPath(remote net.Addr) {
 	s.reorderShift = 0
 	s.spuriousLen = 0
 	s.spuriousNext = 0
+	// 新路径的 MTU 与旧路径无关：记忆值来自旧路径，这里从头探测。
 	s.mtu = mtuState{}
-	s.mtu.init(initialMTU(s.conn.options.MTU), s.conn.options.MTU, remote, s.loadMTU(remote))
+	s.mtu.init(initialMTU(s.conn.options.MTU), s.conn.options.MTU, remote, 0, false)
 	s.rtt = rttEstimator{}
 	s.conn.smoothedRTT.Store(0)
 	s.cc = newCongestionController()
@@ -218,6 +220,9 @@ func (s *sender) runTimers(now time.Time) error {
 		s.dropProbe(packetNumber)
 		c.logDebug("mtu probe of ", candidate, " unanswered, mtu stays ", s.mtu.size)
 		c.tracer.record("udpx:mtu_probe", traceMTUProbe{Candidate: candidate})
+		if s.mtu.exhausted() {
+			s.rememberMTU()
+		}
 	}
 	keepAlive := c.options.KeepAlivePeriod
 	if keepAlive <= 0 && activeStreams > 0 {
@@ -363,16 +368,16 @@ func (s *sender) stepDown() bool {
 	return true
 }
 
-// loadMTU 取上一条会话给这个对端留下的可用 MTU。
-func (s *sender) loadMTU(remote net.Addr) int {
+// loadMTU 取上一条会话给这个对端留下的可用 MTU，第二个值说明记忆是否还在有效期内。
+func (s *sender) loadMTU(remote net.Addr) (int, bool) {
 	if s.conn.options.MTUCache == nil {
-		return 0
+		return 0, false
 	}
 	return s.conn.options.MTUCache.load(remote)
 }
 
-// rememberMTU 只在确证之后记账：探测被确认或 socket 拒收都是硬证据，
-// 探测丢包不下调记忆值，免得一次随机丢包把路径永久锁在小包上。
+// rememberMTU 记下这条路径的结论：探测被确认、socket 拒收都是硬证据，
+// 阶梯走完也没探上去同样是结论。记忆有 TTL，一次偶然的丢包不会把路径永久锁在小包上。
 func (s *sender) rememberMTU() {
 	if cache := s.conn.options.MTUCache; cache != nil {
 		cache.store(s.conn.path.Load().remote, s.mtu.size)
