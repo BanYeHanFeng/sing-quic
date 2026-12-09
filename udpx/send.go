@@ -34,9 +34,6 @@ func (c *Conn) step(now time.Time) stepOutcome {
 	if outcome.cause == nil {
 		s.batch.reset()
 		s.take(now)
-		if !s.queued() {
-			s.cc.OnAppLimited()
-		}
 		outcome.sent = s.batch.sent
 		outcome.packets = s.packets()
 		outcome.traced = s.traceSent()
@@ -250,35 +247,43 @@ func (s *sender) take(now time.Time) {
 		if frames == nil {
 			break
 		}
+		// 帧已经从队列里取走：队列空说明这一包之后没有数据撑着，
+		// 它的采样反映不了链路容量，标成 app-limited。
+		if !s.queued() {
+			s.cc.OnAppLimited()
+		}
 		s.packPacket(now, frames)
 	}
 	if s.probeReady() && len(s.batch.sent) < maxSendBatch {
+		s.cc.OnAppLimited()
 		s.packProbe(now)
 	}
 }
 
-// takeFrames 按优先级取下一包的帧：到期的 ACK 单独成包，然后依次是探测重传、
-// 丢包重传、新数据。
+// takeFrames 按优先级取下一包的帧：到期的 ACK 先占位，然后依次是探测重传、
+// 丢包重传、新数据。ACK 与数据同包发出：单独成包的 ACK 每帧都要多付一个包头与校验标签。
 func (s *sender) takeFrames(now time.Time, paced bool) []outFrame {
+	var frames []outFrame
+	room := s.payloadSize()
 	if ack := s.conn.takeAck(now, s.ackRangeLifetime()); ack != nil {
-		return []outFrame{{payload: ack}}
+		frames = append(frames, outFrame{payload: ack})
+		room -= len(ack)
 	}
 	if !paced || !s.pending() {
-		return nil
+		return frames
 	}
 	switch {
 	case len(s.probe) > 0:
-		return s.takeFrom(&s.probe)
+		return append(frames, s.takeFrom(&s.probe, room)...)
 	case len(s.retransmit) > 0:
-		return s.takeFrom(&s.retransmit)
+		return append(frames, s.takeFrom(&s.retransmit, room)...)
 	default:
-		return s.takeFrom(&s.fresh)
+		return append(frames, s.takeFrom(&s.fresh, room)...)
 	}
 }
 
-// takeFrom 按当前 payloadSize 从队首取一包帧：流帧装不下就切开，数据报按当前大小分片。
-func (s *sender) takeFrom(queue *[]outFrame) []outFrame {
-	room := s.payloadSize()
+// takeFrom 按给定的余量从队首取一包帧：流帧装不下就切开，数据报按当前大小分片。
+func (s *sender) takeFrom(queue *[]outFrame, room int) []outFrame {
 	var frames []outFrame
 	for len(*queue) > 0 {
 		frame := (*queue)[0]
@@ -297,7 +302,7 @@ func (s *sender) takeFrom(queue *[]outFrame) []outFrame {
 			}
 			frame.message.queued = false
 		} else if len(frame.payload) > room {
-			if len(frames) > 0 {
+			if len(frames) > 0 || room <= streamHeaderLen {
 				break
 			}
 			if frame.stream == nil {

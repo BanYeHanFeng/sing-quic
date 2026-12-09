@@ -3,6 +3,7 @@ package udpx
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -493,5 +494,55 @@ func TestTraceRecordsRefusedPackets(t *testing.T) {
 		if packet.Raw.Length > limit {
 			t.Fatalf("a %d byte packet was traced as sent, the socket refuses anything above %d", packet.Raw.Length, limit)
 		}
+	}
+}
+
+// 确认与数据同包发出：双向传输时回复数据的包顺路带上确认，不为它单独花一个包头。
+func TestAckRidesAlongWithData(t *testing.T) {
+	dir := t.TempDir()
+	client, server, listener := testSetup(t,
+		Options{MTU: mtuIPv4, Trace: TraceOptions{Dir: dir}},
+		Options{MTU: mtuIPv4, Trace: TraceOptions{Dir: dir}})
+	ctx := testContext(t, 20*time.Second)
+	stream, err := client.OpenStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted, err := server.AcceptStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pump := func(from, to *Stream) {
+		go func() {
+			for {
+				if _, writeErr := from.Write(testPayload(4096)); writeErr != nil {
+					return
+				}
+			}
+		}()
+		_, _ = io.Copy(io.Discard, to)
+	}
+	go pump(stream, accepted)
+	go pump(accepted, stream)
+	time.Sleep(300 * time.Millisecond)
+	_ = client.CloseWithError(nil)
+	_ = server.CloseWithError(nil)
+	_ = listener.Close()
+
+	together := 0
+	for _, path := range traceFiles(t, dir) {
+		_, records := readTrace(t, path)
+		for _, packet := range tracePackets(t, records, "transport:packet_sent") {
+			types := make(map[string]bool, len(packet.Frames))
+			for _, frame := range packet.Frames {
+				types[frame.FrameType] = true
+			}
+			if types["ack"] && types["stream"] {
+				together++
+			}
+		}
+	}
+	if together == 0 {
+		t.Fatal("no packet carried both an acknowledgement and stream data")
 	}
 }
