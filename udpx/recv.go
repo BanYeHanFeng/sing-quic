@@ -65,11 +65,7 @@ func (c *Conn) ackDeadline() time.Time {
 
 // ackDelay 是延迟 ACK 的等待：跟着 RTT 走，但不超过 maxAckDelay。
 func (c *Conn) ackDelay() time.Duration {
-	smoothed := time.Duration(c.smoothedRTT.Load())
-	if smoothed <= 0 {
-		return maxAckDelay
-	}
-	return min(maxAckDelay, max(minAckDelay, smoothed/8))
+	return delayedAckFor(time.Duration(c.smoothedRTT.Load()))
 }
 
 func (c *Conn) handlePacket(packet []byte, packetHeader header, source net.Addr) error {

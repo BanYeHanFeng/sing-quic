@@ -19,7 +19,8 @@ const (
 
 	maxAckDelay = 25 * time.Millisecond
 
-	// ackDelayLimit 是 ACK 帧里报告的延迟上限，编码与解析都以它为界。
+	// ackDelayLimit 是解析对端延迟时的上限：自己报告的延迟不会超过 maxAckDelay，
+	// 对端发来的值再离谱也只影响 RTT 采样，夹住即可。
 	ackDelayLimit = math.MaxUint16 * time.Microsecond
 
 	timerGranularity = time.Millisecond
@@ -221,7 +222,7 @@ func (a ack) appendTo(dst []byte) []byte {
 	start := len(dst)
 	dst = append(dst, frameTypeAck, 0, 0)
 	dst = appendVarint(dst, a.largest)
-	dst = appendVarint(dst, uint64(min(max(a.delay, 0), ackDelayLimit)/time.Microsecond))
+	dst = appendVarint(dst, uint64(min(max(a.delay, 0), maxAckDelay)/time.Microsecond))
 	dst = appendVarint(dst, uint64(a.count-1))
 	dst = appendVarint(dst, a.ranges[0].end-a.ranges[0].start+1)
 	for index := 1; index < a.count; index++ {
@@ -266,7 +267,7 @@ func (s *ackScheduler) pack(now time.Time, lifetime time.Duration) []byte {
 	for index := range packed.count {
 		packed.ranges[index] = s.ranges.ranges[index].pnRange
 	}
-	packed.delay = max(now.Sub(s.largestAt), 0)
+	packed.delay = min(max(now.Sub(s.largestAt), 0), maxAckDelay)
 	s.pending = false
 	s.elicited = 0
 	return packed.appendTo(nil)
@@ -326,6 +327,17 @@ func (e *rttEstimator) pto() time.Duration {
 	return e.rto() + maxAckDelay
 }
 
+// delayedAckFor 是 RTT 为 smoothed 的连接会等多久才回确认。
+func delayedAckFor(smoothed time.Duration) time.Duration {
+	if smoothed <= 0 {
+		return maxAckDelay
+	}
+	return min(maxAckDelay, max(minAckDelay, smoothed/8))
+}
+
+// lossDelay 是判丢的时间阈值：一个包发出这么久还没被确认就算丢了。
+// 补偿项按上限算：确认可能被对端攒到 maxAckDelay 才发，等不到它的包不能算丢——
+// 按实际等待时间补偿会把抖动链路上一批还在路上的包判成丢失，白白重传。
 func lossDelay(rtt rttEstimator) time.Duration {
 	base := rtt.smoothed
 	if rtt.latest > base {
