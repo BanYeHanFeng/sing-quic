@@ -19,3 +19,9 @@ lint_install:
 
 test:
 	go test -v ./...
+
+test_short:
+	go test -short ./...
+
+test_race:
+	go test -race ./...

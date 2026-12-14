@@ -1,0 +1,185 @@
+package quicx
+
+import (
+	"context"
+	"net"
+	"sync"
+	"time"
+
+	"github.com/sagernet/sing-quic/udpx"
+	"github.com/sagernet/sing/common"
+	"github.com/sagernet/sing/common/auth"
+	"github.com/sagernet/sing/common/canceler"
+	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/common/logger"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+)
+
+type ServiceOptions struct {
+	Context    context.Context
+	UDPTimeout time.Duration
+	Handler    ServiceHandler
+	TransportOptions
+}
+
+type ServiceHandler interface {
+	N.TCPConnectionHandlerEx
+	N.UDPConnectionHandlerEx
+}
+
+type Service[U comparable] struct {
+	ctx        context.Context
+	logger     logger.Logger
+	handler    ServiceHandler
+	udpTimeout time.Duration
+	config     udpx.Config
+	deps       udpx.Dependencies
+
+	usersAccess sync.RWMutex
+	userMap     map[[8]byte]userRecord[U]
+
+	listener *udpx.Listener
+}
+
+type userRecord[U comparable] struct {
+	credential udpx.Credential
+	user       U
+}
+
+type UserEntry[U comparable] struct {
+	User     U
+	Password string
+}
+
+func NewService[U comparable](options ServiceOptions) (*Service[U], error) {
+	if options.Context == nil {
+		options.Context = context.Background()
+	}
+	if options.Logger == nil {
+		options.Logger = logger.NOP()
+	}
+	if options.Handler == nil {
+		return nil, E.New("missing handler")
+	}
+	if options.UDPTimeout == 0 {
+		options.UDPTimeout = 5 * time.Minute
+	}
+	return &Service[U]{
+		ctx:        options.Context,
+		logger:     options.Logger,
+		handler:    options.Handler,
+		udpTimeout: options.UDPTimeout,
+		config:     options.udpxConfig(),
+		deps:       options.udpxDependencies(),
+		userMap:    make(map[[8]byte]userRecord[U]),
+	}, nil
+}
+
+func (s *Service[U]) UpdateUsers(userList []UserEntry[U]) {
+	userMap := make(map[[8]byte]userRecord[U], len(userList))
+	for _, user := range userList {
+		credential := udpx.NewCredential(user.Password)
+		userMap[credential.KeyID()] = userRecord[U]{
+			credential: credential,
+			user:       user.User,
+		}
+	}
+	s.usersAccess.Lock()
+	s.userMap = userMap
+	s.usersAccess.Unlock()
+}
+
+func (s *Service[U]) Lookup(keyID [8]byte) (udpx.Credential, bool) {
+	entry, loaded := s.lookup(keyID)
+	return entry.credential, loaded
+}
+
+func (s *Service[U]) lookup(keyID [8]byte) (userRecord[U], bool) {
+	s.usersAccess.RLock()
+	entry, loaded := s.userMap[keyID]
+	s.usersAccess.RUnlock()
+	return entry, loaded
+}
+
+func (s *Service[U]) Start(conn net.PacketConn) error {
+	deps := s.deps
+	deps.NewHandler = s.newHandler()
+	listener, err := udpx.Listen(conn, s, s.config, deps)
+	if err != nil {
+		return err
+	}
+	s.listener = listener
+	return nil
+}
+
+func (s *Service[U]) Close() error {
+	return common.Close(common.PtrOrNil(s.listener))
+}
+
+func (s *Service[U]) newHandler() func(conn *udpx.Conn) udpx.Handler {
+	return func(conn *udpx.Conn) udpx.Handler {
+		entry, loaded := s.lookup(conn.KeyID())
+		if !loaded {
+			return nil
+		}
+		current := &serverSession[U]{
+			service:    s,
+			requestCtx: auth.ContextWithUser(conn.Context(), entry.user),
+			source:     M.SocksaddrFromNet(conn.RemoteAddr()),
+		}
+		current.session = newSession(conn, s.logger, "from "+current.source.String(), nil, current.onUnknownChannel)
+		return current
+	}
+}
+
+type serverSession[U comparable] struct {
+	*session
+	service    *Service[U]
+	requestCtx context.Context
+	source     M.Socksaddr
+}
+
+func (s *serverSession[U]) OnStream(conn *udpx.Conn, stream *udpx.Stream) {
+	if err := s.handleStream(stream); err != nil {
+		_ = stream.Close()
+		s.service.logger.Debug(E.Cause(err, "handle stream request"))
+	}
+}
+
+func (s *serverSession[U]) handleStream(stream *udpx.Stream) error {
+	destination, err := readStreamRequest(stream)
+	if err != nil {
+		return err
+	}
+	s.service.handler.NewConnectionEx(s.requestCtx, &streamConn{
+		stream:      stream,
+		destination: destination,
+	}, s.source.Unwrap(), destination, nil)
+	return nil
+}
+
+func (s *serverSession[U]) onUnknownChannel(channel uint32, message udpMessage) {
+	if !message.destination.IsValid() {
+		return
+	}
+	if s.buried(channel) {
+		traceChannel(s.conn, channelEvent{
+			Channel:     channel,
+			Action:      "dropped",
+			Destination: message.destination.String(),
+			Length:      len(message.data),
+			Reason:      "dissociated",
+		})
+		return
+	}
+	conn := newChannelConn(s.requestCtx, s.session, channel)
+	if !s.addChannel(conn) {
+		conn.closeWithError(E.New("channel is unavailable"))
+		return
+	}
+	traceChannel(s.conn, channelEvent{Channel: channel, Action: "opened", Destination: message.destination.String()})
+	conn.input(message)
+	ctx, packetConn := canceler.NewPacketConn(conn.context, conn, s.service.udpTimeout)
+	go s.service.handler.NewPacketConnectionEx(ctx, packetConn, s.source.Unwrap(), message.destination, nil)
+}
