@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing/common/logger"
@@ -37,12 +38,79 @@ type traceEvent struct {
 	data any
 }
 
+type traceDirectory struct {
+	path  string
+	limit int64
+	used  atomic.Int64
+	refs  int
+}
+
+var (
+	traceDirectoriesMu sync.Mutex
+	traceDirectories   = make(map[string]*traceDirectory)
+)
+
+func acquireTraceDirectory(dir string, capacity int) *traceDirectory {
+	path, err := filepath.Abs(dir)
+	if err != nil {
+		path = filepath.Clean(dir)
+	}
+	traceDirectoriesMu.Lock()
+	defer traceDirectoriesMu.Unlock()
+	if directory, loaded := traceDirectories[path]; loaded {
+		directory.refs++
+		return directory
+	}
+	directory := &traceDirectory{path: path, limit: int64(capacity) << 20, refs: 1}
+	if entries, err := os.ReadDir(path); err == nil {
+		var used int64
+		for _, entry := range entries {
+			if entry.IsDir() || filepath.Ext(entry.Name()) != traceFileExt {
+				continue
+			}
+			info, err := entry.Info()
+			if err != nil {
+				continue
+			}
+			used += info.Size()
+		}
+		directory.used.Store(used)
+	}
+	traceDirectories[path] = directory
+	return directory
+}
+
+func (d *traceDirectory) release() {
+	traceDirectoriesMu.Lock()
+	d.refs--
+	if d.refs == 0 {
+		delete(traceDirectories, d.path)
+	}
+	traceDirectoriesMu.Unlock()
+}
+
+func (d *traceDirectory) reserve(size int64) bool {
+	for {
+		used := d.used.Load()
+		if used+size > d.limit {
+			return false
+		}
+		if d.used.CompareAndSwap(used, used+size) {
+			return true
+		}
+	}
+}
+
+func (d *traceDirectory) unreserve(size int64) {
+	d.used.Add(-size)
+}
+
 type tracer struct {
-	enabled bool
-	start   time.Time
-	path    string
-	limit   int
-	logger  logger.Logger
+	enabled   bool
+	start     time.Time
+	path      string
+	directory *traceDirectory
+	logger    logger.Logger
 
 	mu      sync.Mutex
 	events  chan traceEvent
@@ -76,7 +144,7 @@ func newTracer(options TraceOptions, vantage string, groupID connectionID, log l
 	t.enabled = true
 	t.start = now
 	t.path = path
-	t.limit = capacity << 20
+	t.directory = acquireTraceDirectory(dir, capacity)
 	t.events = make(chan traceEvent, traceQueueSize)
 	t.done = make(chan struct{})
 	go t.run(file, vantage, groupID)
@@ -115,7 +183,7 @@ func (t *tracer) close() {
 }
 
 func (t *tracer) run(file io.WriteCloser, vantage string, groupID connectionID) {
-	sink := traceSink{tracer: t, writer: bufio.NewWriterSize(file, 64<<10), limit: t.limit}
+	sink := traceSink{tracer: t, writer: bufio.NewWriterSize(file, 64<<10), directory: t.directory}
 	if sink.writeHeader(vantage, groupID) {
 		sink.writeEvents()
 	}
@@ -124,6 +192,7 @@ func (t *tracer) run(file io.WriteCloser, vantage string, groupID connectionID) 
 	if sink.written == 0 {
 		_ = os.Remove(t.path)
 	}
+	t.directory.release()
 	close(t.done)
 }
 
@@ -131,7 +200,7 @@ type traceSink struct {
 	tracer    *tracer
 	writer    *bufio.Writer
 	record    []byte
-	limit     int
+	directory *traceDirectory
 	written   int
 	events    int
 	dropped   int
@@ -205,14 +274,19 @@ func (s *traceSink) writeEvents() {
 }
 
 func (s *traceSink) put(line []byte) bool {
-	if s.failure != nil {
+	if s.failure != nil || s.truncated {
 		return false
 	}
-	if s.written+len(line)+2 > s.limit {
+	size := int64(len(line) + 2)
+	if !s.directory.reserve(size) {
 		s.exhausted()
 		return false
 	}
-	return s.writeLine(line)
+	if !s.writeLine(line) {
+		s.directory.unreserve(size)
+		return false
+	}
+	return true
 }
 
 func (s *traceSink) writeLine(line []byte) bool {
@@ -248,7 +322,7 @@ func (s *traceSink) exhausted() {
 		return
 	}
 	s.truncated = true
-	s.tracer.logger.Debug("udpx: trace file ", s.tracer.path, " is full at ", s.limit, " bytes after ", s.events, " events")
+	s.tracer.logger.Debug("udpx: trace directory ", s.directory.path, " is full at ", s.directory.limit, " bytes, stopped the trace at ", s.written, " bytes after ", s.events, " events")
 }
 
 func (id connectionID) String() string {

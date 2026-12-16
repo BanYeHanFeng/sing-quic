@@ -38,7 +38,7 @@ func run() error {
 	mtu := flag.Int("mtu", 0, "packet size limit, zero to discover it")
 	debug := flag.Bool("debug", false, "print the transport's own log")
 	trace := flag.String("trace", "", "directory for qlog files")
-	traceCapacity := flag.Int("trace-capacity", 0, "qlog file size limit in MB")
+	traceCapacity := flag.Int("trace-capacity", 0, "qlog directory size limit in MB")
 	flag.Parse()
 
 	config := udpx.Config{

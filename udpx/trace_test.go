@@ -249,16 +249,39 @@ func TestTraceCapacityLimit(t *testing.T) {
 	if len(files) == 0 {
 		t.Fatal("the trace directory holds no qlog")
 	}
+	var total int64
 	for _, path := range files {
 		info, err := os.Stat(path)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if info.Size() > 1<<20+64<<10 {
-			t.Fatalf("the trace file grew to %d bytes", info.Size())
-		}
+		total += info.Size()
 		_, records := readTrace(t, path)
 		requireTraces(t, records, "udpx:trace_closed")
+	}
+	if total > 1<<20+64<<10 {
+		t.Fatalf("the trace directory grew to %d bytes", total)
+	}
+}
+
+func TestTraceCapacityCountsExistingFiles(t *testing.T) {
+	dir := t.TempDir()
+	existing := filepath.Join(dir, "old"+traceFileExt)
+	err := os.WriteFile(existing, make([]byte, 900<<10), 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	traceTransfer(t, dir, 1, 1<<20)
+	var total int64
+	for _, path := range traceFiles(t, dir) {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		total += info.Size()
+	}
+	if total > 1<<20+64<<10 {
+		t.Fatalf("the trace directory grew to %d bytes", total)
 	}
 }
 
@@ -273,8 +296,8 @@ func (failingFile) Close() error {
 }
 
 func TestTraceWriteFailureStopsWriting(t *testing.T) {
-	tr := &tracer{start: time.Now(), limit: 1 << 20, logger: logger.NOP()}
-	sink := traceSink{tracer: tr, writer: bufio.NewWriterSize(failingFile{}, 16), limit: 1 << 20}
+	tr := &tracer{start: time.Now(), logger: logger.NOP()}
+	sink := traceSink{tracer: tr, writer: bufio.NewWriterSize(failingFile{}, 16), directory: &traceDirectory{limit: 1 << 20}}
 	if sink.writeHeader("client", connectionID{}) {
 		t.Fatal("the header was written to a failing file")
 	}
@@ -289,13 +312,13 @@ func TestTraceWriteFailureStopsWriting(t *testing.T) {
 	}
 	dir := t.TempDir()
 	tr = &tracer{
-		enabled: true,
-		start:   time.Now(),
-		path:    filepath.Join(dir, "client-0000000000000000-20260101T000000.000000"+traceFileExt),
-		limit:   1 << 20,
-		logger:  logger.NOP(),
-		events:  make(chan traceEvent, 4),
-		done:    make(chan struct{}),
+		enabled:   true,
+		start:     time.Now(),
+		path:      filepath.Join(dir, "client-0000000000000000-20260101T000000.000000"+traceFileExt),
+		directory: acquireTraceDirectory(dir, 1),
+		logger:    logger.NOP(),
+		events:    make(chan traceEvent, 4),
+		done:      make(chan struct{}),
 	}
 	tr.events <- traceEvent{name: "transport:connection_started", data: traceConnectionStarted{Role: "client"}}
 	go tr.run(failingFile{}, "client", connectionID{})
