@@ -178,9 +178,10 @@ func (b *bandwidthSampler) OnPacketSent(sentTime time.Time, packetNumber PacketN
 	}
 	if !b.lastAckedPacketSentTime.IsZero() {
 		if sentTime.After(b.lastAckedPacketSentTime) {
+			state.sendElapsed = sentTime.Sub(b.lastAckedPacketSentTime)
 			state.sendRate = bandwidthFromDelta(
 				b.totalBytesSent-b.totalBytesSentAtLastAckedPacket,
-				sentTime.Sub(b.lastAckedPacketSentTime),
+				state.sendElapsed,
 			)
 		} else {
 			state.sendRate = infBandwidth
@@ -195,6 +196,7 @@ func (b *bandwidthSampler) OnCongestionEvent(
 	lostPackets []LostPacketInfo,
 	maxBandwidth Bandwidth,
 	estBandwidthUpperBound Bandwidth,
+	minRtt time.Duration,
 	roundTripCount roundTripCount,
 ) congestionEventSample {
 	eventSample := newCongestionEventSample()
@@ -205,7 +207,7 @@ func (b *bandwidthSampler) OnCongestionEvent(
 	}
 
 	for _, p := range ackedPackets {
-		sample := b.onPacketAcknowledged(ackTime, p)
+		sample := b.onPacketAcknowledged(ackTime, p, minRtt)
 		if sample.rtt != 0 {
 			eventSample.sampleRtt = min(eventSample.sampleRtt, sample.rtt)
 		}
@@ -233,7 +235,7 @@ func (b *bandwidthSampler) onAppLimited() {
 	b.endOfAppLimitedPhase = b.lastSentPacket
 }
 
-func (b *bandwidthSampler) onPacketAcknowledged(ackTime time.Time, packet AckedPacketInfo) bandwidthSample {
+func (b *bandwidthSampler) onPacketAcknowledged(ackTime time.Time, packet AckedPacketInfo, minRtt time.Duration) bandwidthSample {
 	sample := newBandwidthSample()
 
 	b.totalBytesAcked += packet.BytesAcked
@@ -252,17 +254,24 @@ func (b *bandwidthSampler) onPacketAcknowledged(ackTime time.Time, packet AckedP
 		return *sample
 	}
 
-	if ackTime.Sub(packet.priorAckTime) <= 0 {
+	ackElapsed := ackTime.Sub(packet.priorAckTime)
+	if ackElapsed <= 0 {
 		return *sample
 	}
 
-	ackRate := bandwidthFromDelta(b.totalBytesAcked-packet.delivered, ackTime.Sub(packet.priorAckTime))
-
-	sample.bandwidth = min(packet.sendRate, ackRate)
 	sample.rtt = ackTime.Sub(packet.TimeSent)
 	if sample.rtt > packet.AckDelay {
 		sample.rtt -= packet.AckDelay
 	}
+
+	elapsed := max(packet.sendElapsed, ackElapsed)
+	if elapsed < minRtt {
+		return *sample
+	}
+
+	ackRate := bandwidthFromDelta(b.totalBytesAcked-packet.delivered, elapsed)
+
+	sample.bandwidth = min(packet.sendRate, ackRate)
 
 	return *sample
 }

@@ -11,6 +11,7 @@ type SendState struct {
 	delivered    ByteCount
 	sentTotal    ByteCount
 	sendRate     Bandwidth
+	sendElapsed  time.Duration
 	appLimited   bool
 }
 
@@ -48,6 +49,7 @@ type Controller interface {
 	PacingWait(now time.Time) time.Duration
 	GetCongestionWindow() ByteCount
 	SetMinRTTProvider(provider MinRTTProvider)
+	NextDeadline() time.Time
 	State() State
 }
 

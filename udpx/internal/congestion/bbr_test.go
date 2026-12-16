@@ -96,7 +96,7 @@ func TestBbrWindowGrows(t *testing.T) {
 	}
 }
 
-func TestBbrWindowSurvivesRandomLoss(t *testing.T) {
+func TestBbrWindowYieldsToLoss(t *testing.T) {
 	simulation := newBBRSimulation()
 	for round := 0; round < 20; round++ {
 		simulation.send(32)
@@ -108,8 +108,25 @@ func TestBbrWindowSurvivesRandomLoss(t *testing.T) {
 		simulation.lose(10)
 	}
 	after := simulation.controller.GetCongestionWindow()
-	if after < grown*3/4 {
-		t.Fatalf("window of %d after twenty round trips losing a tenth of each, down from %d", after, grown)
+	if after >= grown {
+		t.Fatalf("window of %d after twenty round trips losing a tenth of each, up from %d", after, grown)
+	}
+	sender := simulation.controller.(*bbrSender)
+	if after < sender.minCongestionWindow {
+		t.Fatalf("window of %d under the floor", after)
+	}
+	if sender.inflightHigh == 0 || after > sender.inflightHigh {
+		t.Fatalf("window of %d against a loss bound of %d", after, sender.inflightHigh)
+	}
+	for round := 0; round < bbrLossRecoveryRounds+2; round++ {
+		simulation.send(32)
+		simulation.acknowledge()
+	}
+	if sender.inflightHigh != 0 {
+		t.Fatalf("the loss bound of %d survived %d clean rounds", sender.inflightHigh, bbrLossRecoveryRounds+2)
+	}
+	if recovered := simulation.controller.GetCongestionWindow(); recovered < grown*3/4 {
+		t.Fatalf("window of %d after the loss stopped, down from %d", recovered, grown)
 	}
 }
 
@@ -150,6 +167,50 @@ func TestBbrInitialWindowIsTheCallers(t *testing.T) {
 		if floor := sender.minCongestionWindow; window < floor {
 			t.Errorf("window of %d under the floor of %d", window, floor)
 		}
+	}
+}
+
+func TestBandwidthSampleIsBoundedByMinRtt(t *testing.T) {
+	sampler := newBandwidthSampler(roundTripCount(bandwidthWindowSize))
+	base := time.Unix(0, 0)
+	const minRtt = 3 * time.Millisecond
+	const packetSize = 1000
+	var inFlight ByteCount
+	var sent []AckedPacketInfo
+	send := func(at time.Time, count int) {
+		for range count {
+			packetNumber := PacketNumber(len(sent))
+			state := sampler.OnPacketSent(at, packetNumber, packetSize, inFlight)
+			inFlight += packetSize
+			sent = append(sent, AckedPacketInfo{
+				SendState:    state,
+				TimeSent:     at,
+				BytesAcked:   packetSize,
+				PacketNumber: packetNumber,
+			})
+		}
+	}
+	ack := func(at time.Time) congestionEventSample {
+		sample := sampler.OnCongestionEvent(at, sent, nil, 0, infBandwidth, minRtt, 0)
+		sent = sent[:0]
+		inFlight = 0
+		return sample
+	}
+	send(base, 1)
+	if sample := ack(base.Add(time.Millisecond)); sample.sampleMaxBandwidth != 0 {
+		t.Fatalf("a sample of %d over an interval below the minimum rtt", sample.sampleMaxBandwidth)
+	}
+	send(base.Add(time.Millisecond+20*time.Microsecond), 16)
+	if sample := ack(base.Add(time.Millisecond + 40*time.Microsecond)); sample.sampleMaxBandwidth != 0 {
+		t.Fatalf("a burst acknowledged %d is below the minimum rtt", sample.sampleMaxBandwidth)
+	}
+	send(base.Add(10*time.Millisecond), 8)
+	sample := ack(base.Add(13 * time.Millisecond))
+	if sample.sampleMaxBandwidth == 0 {
+		t.Fatal("no sample over an interval above the minimum rtt")
+	}
+	if limit := bandwidthFromDelta(8*packetSize, 3*time.Millisecond); sample.sampleMaxBandwidth > limit {
+		t.Fatalf("a sample of %d over a path of at most %d", sample.sampleMaxBandwidth, limit)
 	}
 }
 

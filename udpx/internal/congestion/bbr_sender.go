@@ -32,6 +32,12 @@ const (
 	roundTripsWithoutGrowthBeforeExitingStartup           = int64(2)
 )
 
+const (
+	bbrLossThreshold = 0.03
+
+	bbrLossRecoveryRounds = 3
+)
+
 type bbrMode int
 
 const (
@@ -99,6 +105,12 @@ type bbrSender struct {
 	lastSentTime time.Time
 
 	bytesInFlight ByteCount
+
+	roundBytesAcked  ByteCount
+	roundBytesLost   ByteCount
+	roundMaxInFlight ByteCount
+	inflightHigh     ByteCount
+	cleanRounds      int64
 }
 
 func newBbrSender(initialMaxDatagramSize ByteCount, initialWindowPackets int64) *bbrSender {
@@ -191,6 +203,20 @@ func (b *bbrSender) OnTimePassed(now time.Time) {
 	b.updateProbeRtt(now, false)
 }
 
+func (b *bbrSender) NextDeadline() time.Time {
+	if b.mode != bbrModeProbeRtt {
+		return time.Time{}
+	}
+	maxStay := b.enteredProbeRttAt.Add(probeRttMaxStay)
+	if b.exitProbeRttAt.IsZero() {
+		return maxStay
+	}
+	if !b.probeRttRoundPassed && maxStay.After(b.exitProbeRttAt) {
+		return maxStay
+	}
+	return b.exitProbeRttAt
+}
+
 func (b *bbrSender) State() State {
 	return State{
 		Mode:                 b.mode.String(),
@@ -220,8 +246,10 @@ func (b *bbrSender) OnCongestionEvent(priorInFlight ByteCount, eventTime time.Ti
 	for _, p := range ackedPackets {
 		b.bytesInFlight -= p.BytesAcked
 	}
+	var bytesLost ByteCount
 	for _, p := range lostPackets {
 		b.bytesInFlight -= p.BytesLost
+		bytesLost += p.BytesLost
 	}
 
 	if len(ackedPackets) != 0 {
@@ -230,7 +258,7 @@ func (b *bbrSender) OnCongestionEvent(priorInFlight ByteCount, eventTime time.Ti
 	}
 
 	sample := b.sampler.OnCongestionEvent(eventTime,
-		ackedPackets, lostPackets, b.maxBandwidth.getBest(), infBandwidth, b.roundTripCount)
+		ackedPackets, lostPackets, b.maxBandwidth.getBest(), infBandwidth, b.samplerMinRtt(), b.roundTripCount)
 	b.lastSampleIsAppLimited = sample.lastPacketState.appLimited
 	if totalBytesAckedBefore != b.sampler.totalBytesAcked {
 		if !sample.sampleIsAppLimited || sample.sampleMaxBandwidth > b.maxBandwidth.getBest() {
@@ -241,6 +269,8 @@ func (b *bbrSender) OnCongestionEvent(priorInFlight ByteCount, eventTime time.Ti
 	if sample.sampleRtt != infRTT {
 		minRttExpired = b.maybeUpdateMinRtt(eventTime, sample.sampleRtt)
 	}
+
+	bytesAcked := b.sampler.totalBytesAcked - totalBytesAckedBefore
 
 	if b.mode == bbrModeProbeBw {
 		b.updateGainCyclePhase(eventTime, priorInFlight, len(lostPackets) != 0)
@@ -254,10 +284,58 @@ func (b *bbrSender) OnCongestionEvent(priorInFlight ByteCount, eventTime time.Ti
 
 	b.maybeEnterOrExitProbeRtt(eventTime, isRoundStart, minRttExpired)
 
-	bytesAcked := b.sampler.totalBytesAcked - totalBytesAckedBefore
+	if b.mode == bbrModeProbeBw {
+		b.updateLossResponse(isRoundStart, priorInFlight, bytesAcked, bytesLost)
+	}
+
+	if bytesLost > 0 {
+		b.congestionWindow = max(b.minCongestionWindow, b.congestionWindow-bytesLost)
+	}
 
 	b.calculatePacingRate()
 	b.calculateCongestionWindow(bytesAcked)
+}
+
+func (b *bbrSender) samplerMinRtt() time.Duration {
+	minRtt := b.minRtt
+	if b.minRTT != nil {
+		providerMinRtt := b.minRTT.MinRTT()
+		if providerMinRtt > 0 && (minRtt == 0 || providerMinRtt < minRtt) {
+			minRtt = providerMinRtt
+		}
+	}
+	return minRtt
+}
+
+func (b *bbrSender) updateLossResponse(isRoundStart bool, priorInFlight, bytesAcked, bytesLost ByteCount) {
+	b.roundBytesAcked += bytesAcked
+	b.roundBytesLost += bytesLost
+	b.roundMaxInFlight = max(b.roundMaxInFlight, priorInFlight)
+	if !isRoundStart {
+		return
+	}
+	roundAcked, roundLost, roundMaxInFlight := b.roundBytesAcked, b.roundBytesLost, b.roundMaxInFlight
+	b.roundBytesAcked, b.roundBytesLost, b.roundMaxInFlight = 0, 0, 0
+	roundBytes := roundAcked + roundLost
+	if roundBytes < b.minCongestionWindow {
+		return
+	}
+	if float64(roundLost) > bbrLossThreshold*float64(roundBytes) {
+		inflightHigh := max(b.getTargetCongestionWindow(1), roundMaxInFlight*7/8)
+		if b.inflightHigh == 0 || inflightHigh < b.inflightHigh {
+			b.inflightHigh = inflightHigh
+		}
+		b.cleanRounds = 0
+		return
+	}
+	if b.inflightHigh == 0 {
+		return
+	}
+	b.cleanRounds++
+	if b.cleanRounds >= bbrLossRecoveryRounds {
+		b.inflightHigh = 0
+		b.cleanRounds = 0
+	}
 }
 
 func (b *bbrSender) pacingRate() Bandwidth {
@@ -364,6 +442,9 @@ func (b *bbrSender) updateGainCyclePhase(now time.Time, priorInFlight ByteCount,
 		b.lastCycleStart = now
 		b.pacingGain = pacingGain[b.cycleCurrentOffset]
 	}
+	if b.inflightHigh > 0 && b.pacingGain > 1.0 {
+		b.pacingGain = 1.0
+	}
 }
 
 func (b *bbrSender) checkIfFullBandwidthReached() {
@@ -453,7 +534,11 @@ func (b *bbrSender) calculatePacingRate() {
 	if b.bandwidthEstimate() == 0 {
 		return
 	}
-	b.measuredPacingRate = Bandwidth(b.pacingGain * float64(b.bandwidthEstimate()))
+	gain := b.pacingGain
+	if b.inflightHigh > 0 && gain > 1.0 {
+		gain = 1.0
+	}
+	b.measuredPacingRate = Bandwidth(gain * float64(b.bandwidthEstimate()))
 }
 
 func (b *bbrSender) calculateCongestionWindow(bytesAcked ByteCount) {
@@ -464,6 +549,9 @@ func (b *bbrSender) calculateCongestionWindow(bytesAcked ByteCount) {
 	targetWindow := b.getTargetCongestionWindow(b.congestionWindowGain)
 	if b.isAtFullBandwidth {
 		targetWindow += min(b.sampler.maxAckHeight(), b.getTargetCongestionWindow(1))
+	}
+	if b.inflightHigh > 0 {
+		targetWindow = max(min(targetWindow, b.inflightHigh), b.minCongestionWindow)
 	}
 
 	if b.isAtFullBandwidth {

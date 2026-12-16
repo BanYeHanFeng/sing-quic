@@ -133,6 +133,47 @@ func TestBbrLeavesProbeRttWithoutAcknowledgements(t *testing.T) {
 	}
 }
 
+func TestBbrProbeRttWakesForItsDeadline(t *testing.T) {
+	simulation := newIdleSimulation()
+	if deadline := simulation.controller.NextDeadline(); !deadline.IsZero() {
+		t.Fatalf("a deadline of %v before probe rtt", deadline)
+	}
+	simulation.send(100, testDatagramSize)
+	settle := func(count int) {
+		acked := simulation.sent[:count]
+		simulation.now = simulation.now.Add(testRoundTrip)
+		simulation.controller.OnCongestionEvent(simulation.inFlight, simulation.now, acked, nil)
+		simulation.inFlight -= ByteCount(count) * testDatagramSize
+		simulation.sent = simulation.sent[count:]
+	}
+	settle(1)
+	simulation.now = simulation.now.Add(minRttExpiry + time.Second)
+	settle(1)
+	controller := simulation.controller
+	if controller.mode != bbrModeProbeRtt {
+		t.Fatalf("mode %s after the minimum rtt expired", controller.mode)
+	}
+	deadline := controller.NextDeadline()
+	if want := controller.enteredProbeRttAt.Add(probeRttMaxStay); !deadline.Equal(want) {
+		t.Fatalf("probe rtt wakes at %v, expected %v", deadline, want)
+	}
+	controller.OnTimePassed(deadline)
+	if controller.mode != bbrModeProbeRtt {
+		t.Fatal("probe rtt ended before its exit delay")
+	}
+	next := controller.NextDeadline()
+	if want := deadline.Add(probeRttTime); !next.Equal(want) {
+		t.Fatalf("probe rtt wakes at %v, expected %v", next, want)
+	}
+	controller.OnTimePassed(next)
+	if controller.mode == bbrModeProbeRtt {
+		t.Fatal("still probing the minimum rtt after the deadline")
+	}
+	if deadline := controller.NextDeadline(); !deadline.IsZero() {
+		t.Fatalf("a deadline of %v after probe rtt", deadline)
+	}
+}
+
 func TestBbrSkipsProbeRttOnResumingAfterIdle(t *testing.T) {
 	simulation := newIdleSimulation()
 	for round := 0; round < 40; round++ {
