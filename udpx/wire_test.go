@@ -34,6 +34,10 @@ func decodeFrames(payload []byte) ([]struct {
 	return frames, nil
 }
 
+func parseAckFrameOf(frame []byte) (ack, error) {
+	return parseAckFrame(frame[frameHeaderLen:])
+}
+
 func TestFrameRoundTrip(t *testing.T) {
 	payload := appendPingFrame(nil)
 	payload = appendCloseFrame(payload, closeCodeIdleTimeout)
@@ -322,6 +326,45 @@ func TestAckRangeLifetimeFollowsThePath(t *testing.T) {
 	}
 	if lifetime < 3*time.Millisecond {
 		t.Fatalf("ranges retire before a single round trip: %v", lifetime)
+	}
+}
+
+func TestAcknowledgementKeepsTheNewestRanges(t *testing.T) {
+	now := time.Now()
+	var ranges pnRanges
+	for pn := uint64(0); pn <= 2*receivedRangeLimit; pn += 2 {
+		ranges.add(pn, now)
+	}
+	if len(ranges.ranges) != receivedRangeLimit {
+		t.Fatalf("%d ranges are kept", len(ranges.ranges))
+	}
+	scheduler := ackScheduler{ranges: ranges, largestAt: now, pending: true}
+	parsed, err := parseAckFrame(scheduler.pack(now, time.Second)[frameHeaderLen:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed.count != maxAckRanges {
+		t.Fatalf("%d ranges were packed", parsed.count)
+	}
+	lowest := parsed.ranges[parsed.count-1].start
+	if lowest <= ranges.lowest {
+		t.Fatalf("the packed ranges start at %d, not above the retired packets below %d", lowest, ranges.lowest)
+	}
+}
+
+func TestRTTSampleAbsorbsSpikes(t *testing.T) {
+	var estimator rttEstimator
+	estimator.sample(20*time.Millisecond, 0)
+	smoothed := estimator.smoothed
+	estimator.sample(3*time.Second, 0)
+	if estimator.smoothed >= 2*smoothed {
+		t.Fatalf("a single sample moved the smoothed rtt from %v to %v", smoothed, estimator.smoothed)
+	}
+	if estimator.latest > maxRTTSampleFactor*smoothed {
+		t.Fatalf("the spike was kept as the latest rtt of %v", estimator.latest)
+	}
+	if pto := estimator.pto(); pto > 10*smoothed {
+		t.Fatalf("a single spike moved the pto to %v", pto)
 	}
 }
 

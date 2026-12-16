@@ -237,6 +237,107 @@ func TestSocketCloseMigrates(t *testing.T) {
 	}
 }
 
+func TestProbeTimeoutTakesANewPath(t *testing.T) {
+	credential := NewCredential("password")
+	listenerConn := udpConn(t)
+	listener, peers := testListen(t, listenerConn, credential, Config{MTU: mtuIPv4}, Dependencies{})
+	defer listener.Close()
+	link := newSimulatedLink(t, listenerConn.LocalAddr(), linkOptions{})
+	ctx := testContext(t, 20*time.Second)
+	migrated := udpConn(t)
+	var requests atomic.Int32
+	client := testDial(t, ctx, udpConn(t), link.clientAddr(), credential, Config{MTU: mtuIPv4, IdleTimeout: 300 * time.Millisecond}, Dependencies{NewPath: func() (net.PacketConn, net.Addr, error) {
+		requests.Add(1)
+		return migrated, listenerConn.LocalAddr(), nil
+	}})
+	server := testAccept(t, ctx, peers)
+	stream, err := client.OpenStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted, err := server.AcceptStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := testPayload(4096)
+	_, err = stream.Write(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readAll(t, accepted, len(payload))
+
+	link.setLoss(1)
+	lost := testPayload(8192)
+	_, err = stream.Write(lost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitPath(t, client.Conn, migrated)
+	if requests.Load() != 1 {
+		t.Fatalf("the silent path asked for %d new paths", requests.Load())
+	}
+	after := testPayload(4096)
+	_, err = stream.Write(after)
+	if err != nil {
+		t.Fatalf("write after the silent path was replaced: %v", err)
+	}
+	read := readAll(t, accepted, len(lost)+len(after))
+	requirePayload(t, read, append(lost, after...))
+}
+
+func TestRepathRightAfterARecoveryIsIgnored(t *testing.T) {
+	credential := NewCredential("password")
+	listenerConn := udpConn(t)
+	listener, peers := testListen(t, listenerConn, credential, Config{MTU: mtuIPv4}, Dependencies{})
+	defer listener.Close()
+	ctx := testContext(t, 20*time.Second)
+	socket := &failingSocket{PacketConn: udpConn(t)}
+	first, second := udpConn(t), udpConn(t)
+	var requests atomic.Int32
+	client := testDial(t, ctx, socket, listenerConn.LocalAddr(), credential, Config{MTU: mtuIPv4}, Dependencies{NewPath: func() (net.PacketConn, net.Addr, error) {
+		if requests.Add(1) == 1 {
+			return first, listenerConn.LocalAddr(), nil
+		}
+		return second, listenerConn.LocalAddr(), nil
+	}})
+	server := testAccept(t, ctx, peers)
+	stream, err := client.OpenStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted, err := server.AcceptStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := testPayload(4096)
+	_, err = stream.Write(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readAll(t, accepted, len(payload))
+
+	socket.failing.Store(true)
+	_, err = stream.Write(payload)
+	if err != nil {
+		t.Fatalf("write on a dead path: %v", err)
+	}
+	readAll(t, accepted, len(payload))
+	waitPath(t, client.Conn, first)
+	client.Repath()
+	time.Sleep(100 * time.Millisecond)
+	if requests.Load() != 1 {
+		t.Fatalf("the network change asked for %d new paths after a recovery", requests.Load())
+	}
+	if client.LocalAddr().String() != first.LocalAddr().String() {
+		t.Fatalf("the connection migrated again to %v", client.LocalAddr())
+	}
+	_, err = stream.Write(payload)
+	if err != nil {
+		t.Fatalf("write after the coalesced network change: %v", err)
+	}
+	readAll(t, accepted, len(payload))
+}
+
 func TestRepathUnderLoad(t *testing.T) {
 	client, server, listener, repath := testSetupRepath(t, Config{}, Config{})
 	defer listener.Close()

@@ -9,7 +9,7 @@ import (
 )
 
 const (
-	receivedRangeLimit = 32
+	receivedRangeLimit = 64
 
 	maxAckRanges = receivedRangeLimit
 
@@ -24,6 +24,8 @@ const (
 	timerGranularity = time.Millisecond
 
 	initialRTT = 333 * time.Millisecond
+
+	maxRTTSampleFactor = 3
 )
 
 type pnRange struct {
@@ -242,12 +244,12 @@ func (e *rttEstimator) sample(latest, ackDelay time.Duration) {
 	if latest <= 0 {
 		latest = time.Microsecond
 	}
-	e.latest = latest
 	if ackDelay > maxAckDelay {
 		ackDelay = maxAckDelay
 	}
 	if !e.sampled {
 		e.sampled = true
+		e.latest = latest
 		e.smoothed = latest
 		e.rttvar = latest / 2
 		e.min = latest
@@ -256,15 +258,20 @@ func (e *rttEstimator) sample(latest, ackDelay time.Duration) {
 	if latest < e.min {
 		e.min = latest
 	}
-	if latest >= e.min+ackDelay {
-		latest -= ackDelay
+	adjusted := latest
+	if adjusted >= e.min+ackDelay {
+		adjusted -= ackDelay
 	}
-	difference := e.smoothed - latest
+	if e.smoothed > 0 && adjusted > maxRTTSampleFactor*e.smoothed {
+		adjusted = maxRTTSampleFactor * e.smoothed
+	}
+	e.latest = adjusted
+	difference := e.smoothed - adjusted
 	if difference < 0 {
 		difference = -difference
 	}
 	e.rttvar = (3*e.rttvar + difference) / 4
-	e.smoothed = (7*e.smoothed + latest) / 8
+	e.smoothed = (7*e.smoothed + adjusted) / 8
 }
 
 func (e *rttEstimator) rto() time.Duration {

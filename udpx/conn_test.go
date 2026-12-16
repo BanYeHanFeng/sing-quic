@@ -6,9 +6,11 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -22,6 +24,10 @@ func TestIsNormalClose(t *testing.T) {
 		ErrIdleTimeout,
 		ErrProbeTimeout,
 		ErrStreamReset,
+		syscall.ENETUNREACH,
+		syscall.EHOSTUNREACH,
+		syscall.ENETDOWN,
+		os.ErrDeadlineExceeded,
 	} {
 		if !IsNormalClose(err) {
 			t.Fatalf("%v is not a normal close", err)

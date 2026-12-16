@@ -9,7 +9,11 @@ import (
 	"github.com/sagernet/sing-quic/udpx/internal/congestion"
 )
 
-const maxProbeBackoff = 5
+const (
+	maxProbeBackoff = 5
+
+	maxProbeSilence = 5 * time.Second
+)
 
 const frameBufferSize = maxPacketSize
 
@@ -80,10 +84,9 @@ type sender struct {
 	probeSince time.Time
 	lastSentAt time.Time
 
-	reorderShift uint8
-	spurious     [spuriousWindow]uint64
-	spuriousLen  int
-	spuriousNext int
+	reorderShift   uint8
+	reorderShiftAt time.Time
+	spurious       []uint64
 
 	idleAt      time.Time
 	keepAliveAt time.Time
@@ -121,10 +124,15 @@ func (s *sender) resetPath(remote net.Addr) {
 	s.probes = 0
 	s.probeSince = time.Time{}
 	s.reorderShift = 0
-	s.spuriousLen = 0
-	s.spuriousNext = 0
+	s.reorderShiftAt = time.Time{}
+	s.spurious = nil
+	previousMTU := s.mtu
 	s.mtu = mtuState{}
-	s.mtu.init(initialMTU(s.conn.config.MTU), s.conn.config.MTU, remote, 0, false)
+	if sameHost(s.conn.path.current.Load().remote, remote) {
+		s.mtu.inherit(previousMTU, s.conn.config.MTU, remote)
+	} else {
+		s.mtu.init(initialMTU(s.conn.config.MTU), s.conn.config.MTU, remote, 0, false)
+	}
 	s.rtt = rttEstimator{}
 	s.conn.smoothedRTT.Store(0)
 	s.cc = newCongestionController()
@@ -200,12 +208,14 @@ func (s *sender) runTimers(now time.Time) error {
 	}
 	if s.mtu.active && !now.Before(s.mtu.deadline) {
 		candidate, packetNumber := s.mtu.candidate, s.mtu.packet
-		s.mtu.dropCandidate()
+		s.mtu.active = false
 		s.dropProbe(packetNumber)
-		c.logDebug("mtu probe of ", candidate, " unanswered, mtu stays ", s.mtu.size)
 		c.tracer.record("udpx:mtu_probe", traceMTUProbe{Candidate: candidate})
-		if s.mtu.exhausted() {
-			s.rememberMTU()
+		if c.silent(now) {
+			c.logDebug("mtu probe of ", candidate, " unanswered on a silent path, mtu stays ", s.mtu.size)
+		} else {
+			s.mtu.dropValue(candidate)
+			c.logDebug("mtu probe of ", candidate, " unanswered, mtu stays ", s.mtu.size)
 		}
 	}
 	keepAlive := c.config.KeepAlivePeriod
@@ -253,7 +263,7 @@ func (s *sender) probeOldest(now time.Time) error {
 		s.probeSince = now
 	}
 	if silence := s.probeSilence(); now.Sub(s.probeSince) >= silence {
-		s.conn.logDebug("probe ", oldest.packetNumber, " unanswered for ", silence, ", closing")
+		s.conn.logDebug("probe #", s.probes, " (oldest pn=", oldest.packetNumber, ") unanswered for ", silence)
 		return ErrProbeTimeout
 	}
 	s.conn.tracer.record("recovery:packet_lost", tracePacketLost{
@@ -275,7 +285,7 @@ func (s *sender) probeOldest(now time.Time) error {
 }
 
 func (s *sender) probeSilence() time.Duration {
-	return s.conn.config.IdleTimeout
+	return max(3*s.rtt.pto(), min(s.conn.config.IdleTimeout/3, maxProbeSilence))
 }
 
 func (s *sender) ptoDeadline() time.Time {
@@ -312,6 +322,7 @@ func (s *sender) nextDeadline(now time.Time) time.Time {
 	}
 	consider(s.conn.ackDeadline())
 	consider(s.keepAliveAt)
+	consider(s.cc.NextDeadline())
 	if s.mtu.active {
 		consider(s.mtu.deadline)
 	}

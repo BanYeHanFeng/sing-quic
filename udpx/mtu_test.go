@@ -3,6 +3,7 @@ package udpx
 import (
 	"io"
 	"net"
+	"slices"
 	"testing"
 	"time"
 )
@@ -61,6 +62,12 @@ func TestMTUProbeTimeoutFollowsThePath(t *testing.T) {
 		t.Fatalf("a low latency path waits %v", timeout)
 	}
 	s.rtt.sample(400*time.Millisecond, 0)
+	if timeout := s.mtuProbeTimeout(); timeout >= 2*400*time.Millisecond {
+		t.Fatalf("a single high sample moved the probe timeout to %v", timeout)
+	}
+	for range 32 {
+		s.rtt.sample(400*time.Millisecond, 0)
+	}
 	if timeout := s.mtuProbeTimeout(); timeout < 2*400*time.Millisecond {
 		t.Fatalf("a high latency path waits %v", timeout)
 	}
@@ -77,19 +84,13 @@ func TestMTUMemoryDecidesWhereProbingStarts(t *testing.T) {
 		{name: "unknown path", expected: mtuIPv4},
 		{name: "expired memory", remembered: 1352, expected: mtuIPv4},
 		{name: "remembered above the floor", remembered: 1352, valid: true, expected: 1352},
-		{name: "remembered at the floor", remembered: mtuMin, valid: true, expected: 0},
+		{name: "remembered at the floor", remembered: mtuMin, valid: true, expected: mtuIPv4},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
 			var state mtuState
 			state.init(mtuMin, 0, peer, testCase.remembered, testCase.valid)
 			candidate, loaded := state.next(state.size)
-			if testCase.expected == 0 {
-				if loaded {
-					t.Fatalf("a path remembered at the floor still probes %d", candidate)
-				}
-				return
-			}
 			if !loaded || candidate != testCase.expected {
 				t.Fatalf("probed %d (loaded %v), expected %d", candidate, loaded, testCase.expected)
 			}
@@ -97,7 +98,52 @@ func TestMTUMemoryDecidesWhereProbingStarts(t *testing.T) {
 	}
 }
 
-func TestMTUStopsProbingAfterReachingTheFloor(t *testing.T) {
+func TestMTUStateIsInheritedAcrossPaths(t *testing.T) {
+	peer := &net.UDPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 1234}
+	var previous mtuState
+	previous.init(mtuMin, 0, peer, 0, false)
+	previous.size = 1352
+	previous.dropFrom(1352)
+	var state mtuState
+	state.inherit(previous, 0, peer)
+	if state.size != 1352 {
+		t.Fatalf("the path dropped to %d after the migration", state.size)
+	}
+	candidate, loaded := state.next(state.size)
+	if !loaded || candidate != mtuIPv4 {
+		t.Fatalf("the migrated path probes %d (loaded %v)", candidate, loaded)
+	}
+}
+
+func TestSilentPathKeepsTheMTUCandidate(t *testing.T) {
+	epoch := time.Now()
+	conn := &Conn{
+		config: Config{IdleTimeout: 4 * time.Second},
+		deps:   Dependencies{}.withDefaults(),
+		path:   pathState{epoch: epoch},
+		tracer: &tracer{},
+	}
+	conn.path.current.Store(&connPath{remote: &net.UDPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 1}})
+	conn.send.init(conn, mtuMin)
+	conn.path.lastHeard.Store(int64(time.Second))
+	conn.send.mtu.start(mtuIPv4, 0, epoch.Add(time.Second), time.Second)
+	if err := conn.send.runTimers(epoch.Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(conn.send.mtu.candidates, mtuIPv4) {
+		t.Fatal("an unanswered probe on a silent path retired the candidate")
+	}
+	conn.path.lastHeard.Store(int64(4500 * time.Millisecond))
+	conn.send.mtu.start(mtuIPv4, 1, epoch.Add(4*time.Second), time.Second)
+	if err := conn.send.runTimers(epoch.Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(conn.send.mtu.candidates, mtuIPv4) {
+		t.Fatal("an unanswered probe on a live path kept the candidate")
+	}
+}
+
+func TestUnansweredProbesAreNotRemembered(t *testing.T) {
 	credential := NewCredential("password")
 	listenerConn := udpConn(t)
 	listener, _ := testListen(t, listenerConn, credential, Config{MTU: mtuMin}, Dependencies{})
@@ -107,19 +153,23 @@ func TestMTUStopsProbingAfterReachingTheFloor(t *testing.T) {
 	ctx := testContext(t, 20*time.Second)
 	client := testDial(t, ctx, udpConn(t), link.clientAddr(), credential, Config{}, Dependencies{MTUCache: cache})
 	defer client.CloseWithError(nil)
-	var (
-		remembered int
-		valid      bool
-	)
-	deadline := time.Now().Add(time.Duration(len(mtuCandidatesIPv4)) * mtuProbeFloor * 8)
+	s := &client.Conn.send
+	deadline := time.Now().Add(time.Duration(len(mtuCandidatesIPv4)) * mtuProbeFloor * 16)
+	exhausted := false
 	for time.Now().Before(deadline) {
-		if remembered, valid = cache.load(link.clientAddr()); valid {
+		s.mu.Lock()
+		exhausted = !s.mtu.active && s.mtu.exhausted()
+		s.mu.Unlock()
+		if exhausted {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if !valid || remembered != mtuMin {
-		t.Fatalf("the path was remembered as %d (valid %v) after probing the whole ladder", remembered, valid)
+	if !exhausted {
+		t.Fatal("the path kept probing an mtu it never carried")
+	}
+	if remembered, valid := cache.load(link.clientAddr()); valid {
+		t.Fatalf("unanswered probes were remembered as %d", remembered)
 	}
 }
 

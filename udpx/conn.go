@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -24,7 +25,9 @@ func IsNormalClose(err error) bool {
 	}
 	return errors.Is(err, net.ErrClosed) ||
 		errors.Is(err, ErrIdleTimeout) ||
-		errors.Is(err, ErrProbeTimeout)
+		errors.Is(err, ErrProbeTimeout) ||
+		errors.Is(err, os.ErrDeadlineExceeded) ||
+		isPathFailure(err)
 }
 
 func closeErrorOf(cause error) error {
@@ -42,6 +45,8 @@ const (
 	helloRetransmitInterval = 250 * time.Millisecond
 
 	defaultHandshakeTimeout = 10 * time.Second
+
+	pathRecoveryDebounce = time.Second
 )
 
 type Handler interface {
@@ -60,9 +65,11 @@ type pathState struct {
 	mu      sync.Mutex
 	current atomic.Pointer[connPath]
 
-	recoverMu  sync.Mutex
-	repath     atomic.Bool
-	ownsSocket bool
+	recoverMu   sync.Mutex
+	repath      atomic.Bool
+	recovered   atomic.Bool
+	recoveredAt atomic.Int64
+	ownsSocket  bool
 
 	epoch     time.Time
 	lastHeard atomic.Int64
@@ -172,6 +179,10 @@ func (c *Conn) Tracing() bool {
 
 func (c *Conn) heardAt() time.Time {
 	return c.path.epoch.Add(time.Duration(c.path.lastHeard.Load()))
+}
+
+func (c *Conn) silent(now time.Time) bool {
+	return now.Sub(c.heardAt()) >= c.config.IdleTimeout/4
 }
 
 func (c *Conn) logDebug(args ...any) {
@@ -322,6 +333,9 @@ func (c *Conn) Repath() {
 	if c.deps.NewPath == nil {
 		return
 	}
+	if recoveredAt := c.path.recoveredAt.Load(); recoveredAt != 0 && time.Since(time.Unix(0, recoveredAt)) < pathRecoveryDebounce {
+		return
+	}
 	c.path.repath.Store(true)
 	c.wake()
 }
@@ -419,7 +433,7 @@ func (c *Conn) recvLoop() {
 				return
 			}
 			if isClosed(err) && c.path.current.Load() == current {
-				if c.deps.NewPath == nil || !c.recoverPath(current) {
+				if c.deps.NewPath == nil || !c.recoverFailedPath(current) {
 					c.close(net.ErrClosed, false)
 					return
 				}

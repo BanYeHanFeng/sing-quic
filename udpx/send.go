@@ -8,6 +8,7 @@ import (
 
 	"github.com/sagernet/sing-quic/udpx/internal/congestion"
 	"github.com/sagernet/sing-quic/udpx/internal/udpio"
+	E "github.com/sagernet/sing/common/exceptions"
 )
 
 const (
@@ -59,6 +60,9 @@ func (c *Conn) sendLoop() {
 			c.write(outcome)
 		}
 		if outcome.cause != nil {
+			if errors.Is(outcome.cause, ErrProbeTimeout) && c.recoverSilentPath() {
+				continue
+			}
 			c.close(outcome.cause, true)
 			return
 		}
@@ -78,15 +82,40 @@ func (c *Conn) recoverPath(failed *connPath) bool {
 	if c.path.current.Load() != failed {
 		return true
 	}
+	if c.ctx.Err() != nil {
+		return false
+	}
 	socket, remote, err := c.deps.NewPath()
 	if err != nil {
-		c.logDebug("no new path: ", err)
+		if !E.IsCanceled(err) {
+			c.logDebug("no new path: ", err)
+		}
 		return false
 	}
 	if err = c.setPath(socket, remote); err != nil {
 		_ = socket.Close()
 		return false
 	}
+	return true
+}
+
+func (c *Conn) recoverFailedPath(failed *connPath) bool {
+	if !c.recoverPath(failed) {
+		return false
+	}
+	c.path.recoveredAt.Store(time.Now().UnixNano())
+	return true
+}
+
+func (c *Conn) recoverSilentPath() bool {
+	if c.deps.NewPath == nil || c.path.recovered.Load() {
+		return false
+	}
+	c.logDebug("the path stopped answering, trying a new one")
+	if !c.recoverFailedPath(c.path.current.Load()) {
+		return false
+	}
+	c.path.recovered.Store(true)
 	return true
 }
 
@@ -108,7 +137,7 @@ func (c *Conn) write(outcome stepOutcome) {
 	if !isMessageTooLong(err) {
 		if c.deps.NewPath != nil && isPathFailure(err) {
 			c.logDebug("path failed: ", err)
-			if c.recoverPath(outcome.path) {
+			if c.recoverFailedPath(outcome.path) {
 				return
 			}
 		}

@@ -22,6 +22,7 @@ type receiver struct {
 
 func (c *Conn) rxPacket(packetNumber uint64, ackEliciting bool, now time.Time) {
 	c.path.lastHeard.Store(int64(now.Sub(c.path.epoch)))
+	c.path.recovered.Store(false)
 	if !ackEliciting {
 		return
 	}

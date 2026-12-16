@@ -136,9 +136,6 @@ func (m *mtuState) init(size, configured int, remote net.Addr, remembered int, r
 	if configured > 0 {
 		return
 	}
-	if rememberedValid && remembered <= mtuMin {
-		return
-	}
 	m.candidates = mtuCandidatesFor(remote)
 	if !rememberedValid || !slices.Contains(m.candidates, remembered) {
 		return
@@ -151,6 +148,15 @@ func (m *mtuState) init(size, configured int, remote net.Addr, remembered int, r
 		}
 	}
 	m.candidates = ordered
+}
+
+func (m *mtuState) inherit(previous mtuState, configured int, remote net.Addr) {
+	m.size = initialMTU(configured)
+	if configured > 0 {
+		return
+	}
+	m.size = max(m.size, previous.size)
+	m.candidates = mtuCandidatesFor(remote)
 }
 
 func (m *mtuState) next(current int) (int, bool) {

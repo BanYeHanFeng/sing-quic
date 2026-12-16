@@ -13,7 +13,11 @@ const (
 
 	maxReorderShift = 4
 
-	spuriousWindow = 32
+	spuriousWindow = 128
+
+	reorderDecayRounds = 64
+
+	reorderDecayFloor = time.Second
 )
 
 type sentPacket struct {
@@ -77,10 +81,10 @@ func (f *inFlight) ack(ranges []pnRange) []*sentPacket {
 	return acked
 }
 
-func (f *inFlight) lost(now time.Time, largestAcked uint64, lossDelay time.Duration, ackTruncated bool, threshold uint64) []lostPacket {
+func (f *inFlight) lost(now time.Time, largestAcked, lowestAcked uint64, lossDelay time.Duration, threshold uint64) []lostPacket {
 	var lost []lostPacket
 	for _, packet := range f.packets {
-		trigger := lostTrigger(packet, now, largestAcked, lossDelay, ackTruncated, threshold)
+		trigger := lostTrigger(packet, now, largestAcked, lowestAcked, lossDelay, threshold)
 		if trigger == "" {
 			break
 		}
@@ -135,11 +139,11 @@ func coversPacketNumber(ranges []pnRange, packetNumber uint64) bool {
 	return false
 }
 
-func lostTrigger(packet *sentPacket, now time.Time, largestAcked uint64, lossDelay time.Duration, ackTruncated bool, threshold uint64) string {
+func lostTrigger(packet *sentPacket, now time.Time, largestAcked, lowestAcked uint64, lossDelay time.Duration, threshold uint64) string {
 	if largestAcked < packet.packetNumber {
 		return ""
 	}
-	if !ackTruncated && largestAcked-packet.packetNumber >= threshold {
+	if packet.packetNumber >= lowestAcked && largestAcked-packet.packetNumber >= threshold {
 		return "reordering_threshold"
 	}
 	if now.Sub(packet.sentAt) >= lossDelay {
@@ -149,25 +153,38 @@ func lostTrigger(packet *sentPacket, now time.Time, largestAcked uint64, lossDel
 }
 
 func (s *sender) noteLost(packetNumber uint64) {
-	s.spurious[s.spuriousNext] = packetNumber
-	s.spuriousNext = (s.spuriousNext + 1) % spuriousWindow
-	if s.spuriousLen < spuriousWindow {
-		s.spuriousLen++
+	if len(s.spurious) == spuriousWindow {
+		copy(s.spurious, s.spurious[1:])
+		s.spurious = s.spurious[:spuriousWindow-1]
 	}
+	s.spurious = append(s.spurious, packetNumber)
 }
 
-func (s *sender) noteAcked(ranges []pnRange) {
-	for index := 0; index < s.spuriousLen; index++ {
-		if !coversPacketNumber(ranges, s.spurious[index]) {
+func (s *sender) noteAcked(now time.Time, ranges []pnRange) {
+	spurious := s.spurious[:0]
+	for _, packetNumber := range s.spurious {
+		if !coversPacketNumber(ranges, packetNumber) {
+			spurious = append(spurious, packetNumber)
 			continue
 		}
-		s.spurious[index] = s.spurious[s.spuriousLen-1]
-		s.spuriousLen--
-		index--
 		if s.reorderShift < maxReorderShift {
 			s.reorderShift++
+			s.reorderShiftAt = now
 		}
 	}
+	s.spurious = spurious
+}
+
+func (s *sender) reorderDecay(now time.Time) {
+	if s.reorderShift == 0 {
+		return
+	}
+	interval := max(reorderDecayRounds*s.rtt.smoothed, reorderDecayFloor)
+	if now.Sub(s.reorderShiftAt) < interval {
+		return
+	}
+	s.reorderShift--
+	s.reorderShiftAt = now
 }
 
 func (s *sender) reorderThreshold() uint64 {

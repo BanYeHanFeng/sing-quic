@@ -26,7 +26,8 @@ func (s *sender) handleAck(acknowledgement ack, now time.Time) {
 	if acknowledgement.count == 0 {
 		return
 	}
-	s.noteAcked(acknowledgement.ranges[:acknowledgement.count])
+	s.noteAcked(now, acknowledgement.ranges[:acknowledgement.count])
+	s.reorderDecay(now)
 	s.mtuConfirmed(acknowledgement)
 	priorInFlight := s.inFlight.bytes
 	acked := s.inFlight.ack(acknowledgement.ranges[:acknowledgement.count])
@@ -47,7 +48,8 @@ func (s *sender) handleAck(acknowledgement ack, now time.Time) {
 	s.conn.smoothedRTT.Store(int64(s.rtt.smoothed))
 	s.probes = 0
 	s.probeSince = time.Time{}
-	lost := s.inFlight.lost(now, acknowledgement.largest, lossDelay(s.rtt), acknowledgement.count >= maxAckRanges, s.reorderThreshold())
+	lowestAcked := acknowledgement.ranges[acknowledgement.count-1].start
+	lost := s.inFlight.lost(now, acknowledgement.largest, lowestAcked, lossDelay(s.rtt), s.reorderThreshold())
 	lostInfo := make([]congestion.LostPacketInfo, 0, len(lost))
 	for _, entry := range lost {
 		packet := entry.packet
