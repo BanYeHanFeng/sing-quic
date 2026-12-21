@@ -458,16 +458,30 @@ func TestPTOBackoffAndProbeSilence(t *testing.T) {
 	c.rtt.smoothed = 50 * time.Millisecond
 	c.rtt.rttvar = 5 * time.Millisecond
 	c.probes = 0
-	silence := c.probeSilence()
-	wantSilence := min(max(3*c.rtt.pto(), minProbeSilence), min(c.config.IdleTimeout/3, maxProbeSilence))
-	if silence != wantSilence {
-		t.Fatalf("probe silence with new path %v, want %v", silence, wantSilence)
+	wantSilence := min(max(c.rtt.pto()<<probeSilenceBackoff, minProbeSilence), c.config.IdleTimeout/3)
+	if silence := c.probeSilence(); silence != wantSilence {
+		t.Fatalf("probe silence %v, want %v", silence, wantSilence)
 	}
 	c.deps.NewPath = nil
-	silence = c.probeSilence()
-	wantSilence = max(3*c.rtt.pto(), min(c.config.IdleTimeout/3, maxProbeSilence))
-	if silence != wantSilence {
-		t.Fatalf("probe silence %v, want %v", silence, wantSilence)
+	if silence := c.probeSilence(); silence != wantSilence {
+		t.Fatalf("probe silence without a path factory %v, want %v", silence, wantSilence)
+	}
+	// A 600ms mobile path gets several probe round trips instead of dying
+	// while its first probes are still in flight.
+	c.rtt = rttEstimator{
+		smoothed: 600 * time.Millisecond,
+		latest:   600 * time.Millisecond,
+		min:      600 * time.Millisecond,
+		rttvar:   150 * time.Millisecond,
+		sampled:  true,
+	}
+	if silence := c.probeSilence(); silence < 2*c.rtt.smoothed || silence != min(c.config.IdleTimeout/3, c.rtt.pto()<<probeSilenceBackoff) {
+		t.Fatalf("probe silence on a 600ms path is %v", silence)
+	}
+	// A path whose RTT was reset still owns a round trip.
+	c.rtt = rttEstimator{}
+	if silence := c.probeSilence(); silence < 2*600*time.Millisecond {
+		t.Fatalf("probe silence without samples is %v", silence)
 	}
 	c.config.IdleTimeout = 3 * time.Second
 	if got := c.probeSilence(); got != time.Second {

@@ -11,6 +11,15 @@ import (
 
 const (
 	mtuProbeFloor = 250 * time.Millisecond
+	// mtuProbeInitialTimeout covers probes sent before the path has an RTT
+	// sample: sizing them from the initial RTT retires the largest candidate
+	// on slow links before its answer can arrive.
+	mtuProbeInitialTimeout = 2 * time.Second
+	// mtuRetryDelay is the cool-down before a candidate that timed out is
+	// probed again. Unlike a refusal of the socket, a timeout does not prove
+	// that the path cannot carry the size.
+	mtuRetryDelay = 30 * time.Second
+	mtuMaxRetries = 2
 	mtuMemoryTTL  = 10 * time.Minute
 	mtuCacheLimit = 1024
 )
@@ -102,10 +111,17 @@ func (c *MTUCache) evictLocked(now time.Time) {
 	}
 }
 
+type mtuRetry struct {
+	value   int
+	at      time.Time
+	attempt int
+}
+
 type mtuState struct {
 	size       int
 	candidates []int
 	refused    []int
+	retries    []mtuRetry
 	active     bool
 	packet     uint64
 	candidate  int
@@ -197,6 +213,79 @@ func (m *mtuState) confirm() {
 func (m *mtuState) dropCandidate() {
 	m.refuse(m.candidate)
 	m.dropValue(m.candidate)
+	m.dropRetry(m.candidate)
+}
+
+// retryLater schedules a timed out candidate to be probed again. The cool-down
+// doubles and the candidate is dropped after mtuMaxRetries attempts.
+func (m *mtuState) retryLater(value int, now time.Time) {
+	for index := range m.retries {
+		if m.retries[index].value != value {
+			continue
+		}
+		entry := &m.retries[index]
+		if entry.attempt >= mtuMaxRetries {
+			m.retries = slices.Delete(m.retries, index, index+1)
+			return
+		}
+		entry.attempt++
+		entry.at = now.Add(mtuRetryDelay << (entry.attempt - 1))
+		return
+	}
+	m.retries = append(m.retries, mtuRetry{value: value, at: now.Add(mtuRetryDelay), attempt: 1})
+}
+
+func (m *mtuState) dropRetry(value int) {
+	for index := range m.retries {
+		if m.retries[index].value == value {
+			m.retries = slices.Delete(m.retries, index, index+1)
+			return
+		}
+	}
+}
+
+func (m *mtuState) nextRetry() time.Time {
+	var next time.Time
+	for _, entry := range m.retries {
+		if next.IsZero() || entry.at.Before(next) {
+			next = entry.at
+		}
+	}
+	return next
+}
+
+// revive returns due candidates to the probe list, largest first. Candidates
+// the socket refused stay retired.
+func (m *mtuState) revive(now time.Time) {
+	if len(m.retries) == 0 {
+		return
+	}
+	kept := m.retries[:0]
+	for _, entry := range m.retries {
+		if now.Before(entry.at) {
+			kept = append(kept, entry)
+			continue
+		}
+		if slices.Contains(m.refused, entry.value) {
+			continue
+		}
+		m.insertCandidate(entry.value)
+	}
+	for index := len(kept); index < len(m.retries); index++ {
+		m.retries[index] = mtuRetry{}
+	}
+	m.retries = kept
+}
+
+func (m *mtuState) insertCandidate(value int) {
+	if slices.Contains(m.candidates, value) {
+		return
+	}
+	index := 0
+	for index < len(m.candidates) && m.candidates[index] > value {
+		index++
+	}
+	m.candidates = slices.Insert(m.candidates, index, value)
 }
 
 func (m *mtuState) dropValue(value int) {
@@ -276,7 +365,11 @@ func (c *Conn) mtuProbeReady() bool {
 }
 
 func (c *Conn) mtuProbeTimeout() time.Duration {
-	return max(mtuProbeFloor, 2*c.rtt.pto())
+	timeout := 2 * c.rtt.pto()
+	if !c.rtt.sampled {
+		timeout = max(timeout, mtuProbeInitialTimeout)
+	}
+	return max(mtuProbeFloor, timeout)
 }
 
 func (c *Conn) packMTUProbe(b *packetBuilder, now time.Time) {
@@ -376,6 +469,7 @@ func (c *Conn) runMTUTimers(now time.Time) {
 		return
 	}
 	c.mtuState.dropValue(candidate)
+	c.mtuState.retryLater(candidate, now)
 	c.statsMTUProbeFailures.Add(1)
 	c.logDebug("mtu probe of ", candidate, " unanswered, mtu stays ", c.mtuState.size)
 	c.traceMTUProbeFailed(candidate, "timeout")

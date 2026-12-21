@@ -57,7 +57,7 @@ func TestMTUCacheIsBounded(t *testing.T) {
 func TestMTUProbeTimeoutFollowsThePath(t *testing.T) {
 	unit := newRecoveryUnit(t, Dependencies{}, Config{})
 	c := unit.conn
-	if timeout := c.mtuProbeTimeout(); timeout != max(mtuProbeFloor, 2*c.rtt.pto()) {
+	if timeout := c.mtuProbeTimeout(); timeout != mtuProbeInitialTimeout {
 		t.Fatalf("a path without samples waits %v", timeout)
 	}
 	c.rtt.sample(20*time.Millisecond, 0)
@@ -264,6 +264,69 @@ func TestMTUProbeTimeoutDropsCandidateOnLivePath(t *testing.T) {
 	}
 	if candidate, loaded := c.mtuState.next(c.mtuState.size); !loaded || candidate != 1352 {
 		t.Fatalf("the next probe is %d (%v)", candidate, loaded)
+	}
+}
+
+func TestMTUProbeTimeoutRetriesCandidate(t *testing.T) {
+	unit := newRecoveryUnit(t, Dependencies{}, Config{IdleTimeout: time.Minute})
+	c := unit.conn
+	now := time.Unix(1700000000, 0)
+	c.lastHeard = now
+	builder := newPacketBuilder(c, c.path.Load())
+	builder.now = now
+	c.packMTUProbe(builder, now)
+	deadline := c.mtuState.deadline
+	c.lastHeard = deadline
+	c.runMTUTimers(deadline)
+	if slices.Contains(c.mtuState.candidates, defaultIPv4MTU) {
+		t.Fatal("a timed out candidate stayed in the probe list")
+	}
+	retryAt := deadline.Add(mtuRetryDelay)
+	if next := c.mtuState.nextRetry(); !next.Equal(retryAt) {
+		t.Fatalf("the timed out candidate is retried at %v", next)
+	}
+	// A migration starts with a clean probe list: the new path may carry the
+	// size the old one dropped.
+	var migrated mtuState
+	migrated.inherit(c.mtuState, 0, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if candidate, loaded := migrated.next(migrated.size); !loaded || candidate != defaultIPv4MTU {
+		t.Fatalf("the migrated path probes %d (%v)", candidate, loaded)
+	}
+	if len(migrated.retries) != 0 {
+		t.Fatalf("the migrated path kept %d retries", len(migrated.retries))
+	}
+	// The timer wakes the connection up when the cool-down ends.
+	smaller := c.mtuState
+	smaller.dropValue(1352)
+	smaller.dropValue(1232)
+	c.mtuState = smaller
+	if got := c.nextDeadline(deadline); !got.Equal(retryAt) {
+		t.Fatalf("the connection wakes at %v, want %v", got, retryAt)
+	}
+	c.mtuState.revive(retryAt.Add(-time.Millisecond))
+	if slices.Contains(c.mtuState.candidates, defaultIPv4MTU) {
+		t.Fatal("the candidate was revived before its cool-down")
+	}
+	c.lastHeard = retryAt
+	c.runTimers(retryAt)
+	if !slices.Contains(c.mtuState.candidates, defaultIPv4MTU) {
+		t.Fatal("the timed out candidate was retired forever")
+	}
+	if first := c.mtuState.candidates[0]; first != defaultIPv4MTU {
+		t.Fatalf("the revived candidate probes in %d first", first)
+	}
+	// A refusal by the socket is authoritative and survives the cool-down.
+	c.mtuState.candidate = defaultIPv4MTU
+	c.mtuState.dropCandidate()
+	if len(c.mtuState.retries) != 0 {
+		t.Fatal("a refused candidate kept its retry")
+	}
+	// Retries are bounded.
+	for attempt := range mtuMaxRetries + 1 {
+		c.mtuState.retryLater(defaultIPv4MTU, now)
+		if attempt == mtuMaxRetries && len(c.mtuState.retries) != 0 {
+			t.Fatal("a candidate that timed out again and again was kept")
+		}
 	}
 }
 

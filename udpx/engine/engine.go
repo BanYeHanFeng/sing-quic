@@ -796,6 +796,9 @@ func (c *Conn) nextDeadline(now time.Time) time.Time {
 	if c.mtuState.active {
 		consider(c.mtuState.deadline)
 	}
+	if deadline := c.mtuState.nextRetry(); !deadline.IsZero() {
+		consider(deadline)
+	}
 	return next
 }
 
@@ -867,6 +870,7 @@ func (c *Conn) runTimers(now time.Time) {
 	if deadline := c.datagramReassembler.deadline(); !deadline.IsZero() && !now.Before(deadline) {
 		c.expireDatagramReassembly(now)
 	}
+	c.mtuState.revive(now)
 	c.runMTUTimers(now)
 	c.cc.OnTimePassed(now)
 	idleAt := c.lastHeard.Add(c.config.IdleTimeout)

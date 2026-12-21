@@ -7,6 +7,10 @@ import (
 	"github.com/sagernet/sing-quic/udpx/wire"
 )
 
+// probeSilenceBackoff is the number of backoff steps unanswered probes get
+// before the path is declared dead.
+const probeSilenceBackoff = 4
+
 const (
 	packetThreshold                = 3
 	maxReorderShift                = 2
@@ -16,7 +20,6 @@ const (
 	reorderDecayFloor              = time.Second
 	maxProbeBackoff                = 5
 	minProbeSilence                = time.Second
-	maxProbeSilence                = 5 * time.Second
 	initialCongestionWindowPackets = 32
 	maxRTTSampleFactor             = 3
 	maxInFlightPackets             = 16384
@@ -483,12 +486,14 @@ func (c *Conn) detectLost(now time.Time, largestAcked uint64, lostInfos []conges
 	return lostInfos
 }
 
+// probeSilence bounds how long PTO probes may stay unanswered. It scales with
+// the PTO so that a slow path gets every probe round trip it is owed: a fixed
+// ceiling lets the path die while probes are still in flight, and a path whose
+// RTT was just reset starts from the initial RTT, not from the old one.
 func (c *Conn) probeSilence() time.Duration {
-	silence := min(c.config.IdleTimeout/3, maxProbeSilence)
-	if c.deps.NewPath != nil {
-		return min(max(3*c.rtt.pto(), minProbeSilence), silence)
-	}
-	return max(3*c.rtt.pto(), silence)
+	silence := c.rtt.pto() << probeSilenceBackoff
+	silence = max(silence, minProbeSilence)
+	return min(silence, c.config.IdleTimeout/3)
 }
 
 func (c *Conn) ptoDeadline() time.Time {
