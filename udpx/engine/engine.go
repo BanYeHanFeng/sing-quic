@@ -289,6 +289,7 @@ type Conn struct {
 	inFlight                  inFlightPackets
 	probes                    int
 	probeSince                time.Time
+	pathRecoveries            int
 	reorderShift              uint8
 	reorderShiftAt            time.Time
 	spurious                  []spuriousPacket
@@ -1182,6 +1183,11 @@ func (c *Conn) handleWriteResult(res writeResult, now time.Time) {
 		if c.deps.NewPath == nil {
 			return
 		}
+		if !c.canRecoverPath() {
+			cause, notify := c.decideClose(err, false)
+			c.beginClose(cause, notify, now)
+			return
+		}
 		if c.recoverPath(res.batch.path, now) {
 			return
 		}
@@ -1204,6 +1210,11 @@ func (c *Conn) handleReadError(ev readError, now time.Time) {
 	}
 	if isPathFailure(ev.err) {
 		if c.deps.NewPath == nil {
+			return
+		}
+		if !c.canRecoverPath() {
+			cause, notify := c.decideClose(ev.err, false)
+			c.beginClose(cause, notify, now)
 			return
 		}
 		if c.recoverPath(current, now) {
@@ -1310,6 +1321,7 @@ func (c *Conn) processPayload(traceFrames *[]trace.Frame, traceRanges *[][2]uint
 	outOfOrder := c.rx.accept(packetNumber, now)
 	c.statsPacketsReceived.Add(1)
 	c.lastHeard = now
+	c.notePathAlive()
 	decoder := wire.Decoder{}
 	decoder.Reset(payload)
 	ackEliciting := false

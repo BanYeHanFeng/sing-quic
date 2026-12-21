@@ -16,6 +16,12 @@ const (
 	initialPathGeneration = 1
 	pathRecoveryDebounce  = time.Second
 	maxPendingPathFrames  = 8
+	// maxPathRecoveries bounds consecutive path migrations that never
+	// delivered a packet. Transports with an unlimited path factory (fake TCP
+	// allocates a fresh socket per migration) would otherwise migrate forever
+	// against a session the peer already dropped, so the session must be
+	// closed instead and let the caller re-handshake.
+	maxPathRecoveries = 3
 )
 
 type Path struct {
@@ -163,8 +169,23 @@ func (c *Conn) recoverPath(failed *Path, now time.Time) bool {
 		_ = socket.Close()
 		return false
 	}
+	c.pathRecoveries++
 	c.statsPathRecoveries.Add(1)
 	return true
+}
+
+// canRecoverPath reports whether another migration is allowed. A migration is
+// only useful while the previous ones still delivered packets; a transport that
+// can create paths without limit turns the probe timeout into an endless
+// migration loop otherwise.
+func (c *Conn) canRecoverPath() bool {
+	return c.pathRecoveries < maxPathRecoveries
+}
+
+// notePathAlive clears the recovery counter. Any packet accepted on the current
+// path proves the path is usable in at least the receive direction.
+func (c *Conn) notePathAlive() {
+	c.pathRecoveries = 0
 }
 
 func (c *Conn) handleRepath(now time.Time) {
@@ -183,7 +204,7 @@ func (c *Conn) handleProbeTimeout(now time.Time) {
 	if c.closing {
 		return
 	}
-	if c.deps.NewPath != nil && c.recoverPath(c.path.Load(), now) {
+	if c.deps.NewPath != nil && c.canRecoverPath() && c.recoverPath(c.path.Load(), now) {
 		c.traceProbeTimeout("repath")
 		return
 	}

@@ -422,7 +422,7 @@ func (l *Listener) writeBatch(remote netip.AddrPort, packets []udpio.Packet) (in
 	stream, loaded := l.streams[key]
 	if !loaded {
 		l.mu.Unlock()
-		return valid, sizeErr
+		return 0, E.Cause(udpio.ErrStreamClosed, "faketcp: no stream for ", remote)
 	}
 	l.mu.Unlock()
 	stream.sendMu.Lock()
@@ -434,7 +434,7 @@ func (l *Listener) writeBatch(remote netip.AddrPort, packets []udpio.Packet) (in
 	}
 	if stream.closed {
 		l.mu.Unlock()
-		return valid, sizeErr
+		return 0, E.Cause(udpio.ErrStreamClosed, "faketcp: stream closed for ", remote)
 	}
 	segments := stream.sendSegments[:0]
 	src := netip.AddrPortFrom(stream.localIP, l.port)

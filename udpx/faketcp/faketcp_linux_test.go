@@ -18,6 +18,7 @@ import (
 
 	"github.com/sagernet/sing-quic/udpx/engine"
 	"github.com/sagernet/sing-quic/udpx/handshake"
+	"github.com/sagernet/sing-quic/udpx/udpio"
 )
 
 func requireRoot(t *testing.T) {
@@ -298,6 +299,30 @@ func TestDualStackListenerAcceptsBothFamilies(t *testing.T) {
 			t.Fatalf("%s client read: %q %v", testCase.name, buffer[:n], readErr)
 		}
 		_ = client.Close()
+	}
+}
+
+//nolint:paralleltest // raw socket tests share process-wide port state
+func TestListenerWriteWithoutStreamFails(t *testing.T) {
+	requireRoot(t)
+	serverPort := pickFreePort(t)
+	listener, err := Listen(ListenOptions{
+		ListenAddr: netip.MustParseAddr("127.0.0.1"),
+		Port:       serverPort,
+	})
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer listener.Close()
+
+	payload := []byte("no such stream")
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 23456}
+	if _, err = listener.WriteTo(payload, remote); !errors.Is(err, udpio.ErrStreamClosed) {
+		t.Fatalf("write without a stream reported %v", err)
+	}
+	batch := listener.(udpio.Conn)
+	if written, err := batch.WritePackets([]udpio.Packet{{Data: payload, Addr: remote}}); err == nil || written != 0 {
+		t.Fatalf("batch write without a stream reported written=%d err=%v", written, err)
 	}
 }
 

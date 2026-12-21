@@ -297,6 +297,86 @@ func TestSilentPathRecoversThroughNewPath(t *testing.T) {
 	}, "the new path did not receive packets")
 }
 
+var errSilentPathTest = errors.New("silent path test")
+
+func TestSilentPathClosesSessionAfterRecoveryLimit(t *testing.T) {
+	testLeakCheck(t)
+	clientClock, clientVirtual := newVirtualClock()
+	var serverAddr net.Addr
+	var newPathCalls atomic.Int32
+	pair := setupPair(t, setupOptions{
+		clientConfig: Config{IdleTimeout: 30 * time.Second},
+		clientDeps: Dependencies{
+			Clock: clientClock,
+			NewPath: func() (net.PacketConn, net.Addr, error) {
+				newPathCalls.Add(1)
+				return newMockPacketConn(nil, serverAddr), serverAddr, nil
+			},
+		},
+	})
+	serverAddr = pair.serverAddr
+	// Swap in a socket that swallows everything, then silence the peer so no
+	// packet can ever prove the path alive again: every migration is silent.
+	silent := newMockPacketConn(nil, pair.serverAddr)
+	silent.setWriteFn(func(packets []udpio.Packet) (int, error) {
+		return len(packets), nil
+	})
+	if err := pair.client.SetPath(silent, pair.serverAddr); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 2*time.Second, func() bool {
+		return pair.client.Stats().PathSwitches == 1
+	}, "the initial path switch was not applied")
+	pair.server.abortWithCause(errSilentPathTest)
+	if err := pair.client.Ping(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if pair.clientHandler.closeCount.Load() > 0 {
+			break
+		}
+		clientVirtual.Advance(200 * time.Millisecond)
+		time.Sleep(2 * time.Millisecond)
+	}
+	cause := waitHandlerClosed(t, pair.clientHandler, time.Second)
+	if !errors.Is(cause, ErrProbeTimeout) {
+		t.Fatalf("the silent path closed with %v", cause)
+	}
+	if calls := newPathCalls.Load(); calls != maxPathRecoveries {
+		t.Fatalf("NewPath called %d times, want %d", calls, maxPathRecoveries)
+	}
+	if recoveries := pair.client.Stats().PathRecoveries; recoveries != maxPathRecoveries {
+		t.Fatalf("path recoveries %d, want %d", recoveries, maxPathRecoveries)
+	}
+}
+
+func TestPathRecoveryLimitResetsOnReceivedPacket(t *testing.T) {
+	unit := newRecoveryUnit(t, Dependencies{NewPath: func() (net.PacketConn, net.Addr, error) {
+		return newMockPacketConn(nil, nil), nil, nil
+	}}, Config{})
+	c := unit.conn
+	now := time.Unix(1700000000, 0)
+	c.pathRecoveries = maxPathRecoveries
+	if c.canRecoverPath() {
+		t.Fatal("a connection that never received a packet kept migrating")
+	}
+	c.notePathAlive()
+	if !c.canRecoverPath() {
+		t.Fatal("a received packet did not clear the recovery limit")
+	}
+	c.pathRecoveries = maxPathRecoveries
+	if c.canRecoverPath() {
+		t.Fatal("the recovery limit was not enforced")
+	}
+	if !c.recoverPath(c.path.Load(), now) {
+		t.Fatal("an explicit path change was refused by the recovery limit")
+	}
+	if c.pathRecoveries != maxPathRecoveries+1 {
+		t.Fatalf("path recoveries %d after an explicit path change", c.pathRecoveries)
+	}
+}
+
 func TestPathFailureStreamCloseIsNormalClose(t *testing.T) {
 	if !IsNormalClose(udpio.ErrStreamClosed) {
 		t.Fatal("a transport stream close was not classified as a normal close")
