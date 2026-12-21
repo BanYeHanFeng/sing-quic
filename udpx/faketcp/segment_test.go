@@ -235,3 +235,44 @@ func BenchmarkParseSegment(b *testing.B) {
 		}
 	}
 }
+
+func TestSegmentHeaderReuseChecksum(t *testing.T) {
+	t.Parallel()
+	for _, endpoints := range [][2]netip.AddrPort{
+		{netip.MustParseAddrPort("192.0.2.1:20000"), netip.MustParseAddrPort("198.51.100.2:1080")},
+		{netip.MustParseAddrPort("[2001:db8::1]:20000"), netip.MustParseAddrPort("[2001:db8::2]:1080")},
+	} {
+		src, dst := endpoints[0], endpoints[1]
+		ipHeaderLen := ipv4HeaderLen
+		if !src.Addr().Is4() {
+			ipHeaderLen = ipv6HeaderLen
+		}
+		buffer := bytes.Repeat([]byte{0xaa}, maxSegmentHeaderLen)
+		for round := range 4 {
+			payload := []byte("reused header buffer payload")
+			frame, ok := buildSegmentHeader(buffer, src, dst, uint32(1000+round), 2000, tcpFlagACK|tcpFlagPSH, handshakeOptions, payload)
+			if !ok {
+				t.Fatal("build failed")
+			}
+			if src.Addr().Is4() {
+				if checksumFinish(checksumAdd(0, frame[:ipHeaderLen])) != 0 {
+					t.Fatalf("round %d: invalid IPv4 header checksum", round)
+				}
+				if frame[1] != 0 {
+					t.Fatalf("round %d: stale IPv4 DSCP/ECN %#x", round, frame[1])
+				}
+			} else if !bytes.Equal(frame[1:4], []byte{0, 0, 0}) {
+				t.Fatalf("round %d: stale IPv6 traffic class/flow label %x", round, frame[1:4])
+			}
+			tcp := frame[ipHeaderLen : ipHeaderLen+tcpHeaderLen+len(handshakeOptions)]
+			if binary.BigEndian.Uint16(tcp[18:20]) != 0 {
+				t.Fatalf("round %d: stale TCP urgent pointer", round)
+			}
+			sum := checksumAdd(pseudoHeaderSum(src.Addr(), dst.Addr(), len(tcp)+len(payload)), tcp)
+			sum = checksumAdd(sum, payload)
+			if checksumFinish(sum) != 0 {
+				t.Fatalf("round %d: invalid TCP checksum", round)
+			}
+		}
+	}
+}

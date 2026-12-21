@@ -146,15 +146,19 @@ func buildSegmentHeader(
 	ip := frame[:ipHeaderLen]
 	if srcAddr.Is4() {
 		ip[0] = 0x45
+		ip[1] = 0
 		binary.BigEndian.PutUint16(ip[2:4], uint16(headerLen+len(payload)))
+		binary.BigEndian.PutUint16(ip[4:6], 0)
 		binary.BigEndian.PutUint16(ip[6:8], ipv4DFFlag)
 		ip[8] = defaultTTL
 		ip[9] = ipProtocolTCP
+		binary.BigEndian.PutUint16(ip[10:12], 0)
 		copy(ip[12:16], srcAddr.AsSlice())
 		copy(ip[16:20], dstAddr.AsSlice())
 		binary.BigEndian.PutUint16(ip[10:12], checksumFinish(checksumAdd(0, ip)))
 	} else {
 		ip[0] = 0x60 | ipv6TrafficClass<<4
+		clear(ip[1:4])
 		binary.BigEndian.PutUint16(ip[4:6], uint16(tcpLen))
 		ip[6] = ipProtocolTCP
 		ip[7] = defaultTTL
@@ -170,6 +174,8 @@ func buildSegmentHeader(
 	tcp[12] = uint8(tcpHeaderWithOptions/4) << 4
 	tcp[13] = flags
 	binary.BigEndian.PutUint16(tcp[14:16], defaultWindow)
+	binary.BigEndian.PutUint16(tcp[16:18], 0)
+	binary.BigEndian.PutUint16(tcp[18:20], 0)
 	copy(tcp[tcpHeaderLen:], options)
 	sum := pseudoHeaderSum(srcAddr, dstAddr, tcpLen)
 	sum = checksumAdd(sum, tcp)
