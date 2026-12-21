@@ -47,6 +47,7 @@ const (
 var (
 	ErrIdleTimeout      = errors.New("udpx: idle timeout")
 	ErrProbeTimeout     = errors.New("udpx: probe timeout")
+	ErrSessionReset     = errors.New("udpx: peer does not know the session")
 	ErrProtocolError    = errors.New("udpx: protocol error")
 	ErrFlowControlError = errors.New("udpx: flow control error")
 )
@@ -79,7 +80,7 @@ func IsNormalClose(err error) bool {
 		return true
 	}
 	if errors.Is(err, net.ErrClosed) || errors.Is(err, ErrIdleTimeout) || errors.Is(err, ErrProbeTimeout) ||
-		errors.Is(err, os.ErrDeadlineExceeded) || isPathFailure(err) {
+		errors.Is(err, ErrSessionReset) || errors.Is(err, os.ErrDeadlineExceeded) || isPathFailure(err) {
 		return true
 	}
 	var peerClose *PeerCloseError
@@ -163,6 +164,7 @@ type ConnStats struct {
 	ProtocolErrors       uint64
 	UnknownFrames        uint64
 	UnknownCID           uint64
+	SessionResets        uint64
 	LateHandshake        uint64
 	PingsReceived        uint64
 	PingsSent            uint64
@@ -318,6 +320,7 @@ type Conn struct {
 	statsProtocolErrors       atomic.Uint64
 	statsUnknownFrames        atomic.Uint64
 	statsUnknownCID           atomic.Uint64
+	statsSessionResets        atomic.Uint64
 	statsLateHandshake        atomic.Uint64
 	statsPingsReceived        atomic.Uint64
 	statsPingsSent            atomic.Uint64
@@ -546,6 +549,7 @@ func (c *Conn) Stats() ConnStats {
 		ProtocolErrors:       c.statsProtocolErrors.Load(),
 		UnknownFrames:        c.statsUnknownFrames.Load(),
 		UnknownCID:           c.statsUnknownCID.Load(),
+		SessionResets:        c.statsSessionResets.Load(),
 		LateHandshake:        c.statsLateHandshake.Load(),
 		PingsReceived:        c.statsPingsReceived.Load(),
 		PingsSent:            c.statsPingsSent.Load(),

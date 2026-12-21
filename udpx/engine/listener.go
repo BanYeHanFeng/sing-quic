@@ -179,6 +179,7 @@ func (l *Listener) dispatch(routes *[]inboundRoute, datagram []byte, source net.
 	l.mu.Unlock()
 	if conn == nil {
 		l.statsUnknownCID.Add(1)
+		l.sendSessionReset(header.CID, source)
 		return
 	}
 	buffer := conn.acquireRecvBuffer(len(datagram))
@@ -214,9 +215,27 @@ func (l *Listener) routePacket(routes *[]inboundRoute, conn *Conn, packet inboun
 	*routes = append(*routes, inboundRoute{conn: conn, batch: batch})
 }
 
+// sendSessionReset tells the sender of an unknown connection ID that its
+// session is gone, so it re-handshakes after one round trip instead of waiting
+// for its probe timeout. The reply is stateless and smaller than any packet
+// that can trigger it.
+func (l *Listener) sendSessionReset(cid wire.CID, source net.Addr) {
+	packet, err := wire.AppendSessionReset(nil, cid)
+	if err != nil {
+		return
+	}
+	if _, err = l.io.WritePackets([]udpio.Packet{{Data: packet, Addr: source}}); err != nil && l.ctx.Err() == nil {
+		l.deps.Logger.Debug("udpx: send session reset to ", source, " failed: ", err)
+	}
+}
+
 func (l *Listener) handleHello(hello []byte, source net.Addr) {
+	header, _, parseErr := wire.ParseLongHeader(hello)
+	if parseErr == nil && header.Type == wire.HandshakeSessionReset {
+		return
+	}
 	var clientID wire.CID
-	if header, _, parseErr := wire.ParseLongHeader(hello); parseErr == nil {
+	if parseErr == nil {
 		clientID = header.CID
 	}
 	serverHandshake, cached, err := l.server.Accept(hello)

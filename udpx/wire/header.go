@@ -145,6 +145,9 @@ type HandshakeType uint8
 const (
 	HandshakeClientHello HandshakeType = 0
 	HandshakeServerHello HandshakeType = 1
+	// HandshakeSessionReset is a stateless hint: the sender holds no session
+	// for the echoed connection ID. It carries no body.
+	HandshakeSessionReset HandshakeType = 2
 )
 
 type LongHeader struct {
@@ -153,8 +156,16 @@ type LongHeader struct {
 	CID     CID
 }
 
+func AppendSessionReset(dst []byte, cid CID) ([]byte, error) {
+	return AppendLongHeader(dst, LongHeader{
+		Type:    HandshakeSessionReset,
+		Version: Version,
+		CID:     cid,
+	})
+}
+
 func AppendLongHeader(dst []byte, h LongHeader) ([]byte, error) {
-	if h.Type > HandshakeServerHello {
+	if h.Type > HandshakeSessionReset {
 		return dst, ErrInvalidHandshakeType
 	}
 	code, err := cidCode(h.CID)
@@ -177,7 +188,7 @@ func ParseLongHeader(packet []byte) (LongHeader, int, error) {
 		return LongHeader{}, 0, ErrNotLongHeader
 	}
 	messageType := flags & longFlagsTypeMask
-	if messageType > byte(HandshakeServerHello) {
+	if messageType > byte(HandshakeSessionReset) {
 		return LongHeader{}, 0, ErrInvalidHandshakeType
 	}
 	cidLen, err := cidLenOfCode((flags >> shortFlagsCIDShift) & cidLengthCodeMask)

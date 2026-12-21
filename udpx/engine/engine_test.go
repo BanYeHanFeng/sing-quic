@@ -809,6 +809,48 @@ func TestListenerDropsMalformedAndUnknownCID(t *testing.T) {
 	}
 }
 
+func TestUnknownCIDHintClosesClientSession(t *testing.T) {
+	testLeakCheck(t)
+	pair := setupPair(t, setupOptions{})
+	// Forget the server side session without telling the client.
+	pair.listener.mu.Lock()
+	delete(pair.listener.conns, pair.server.LocalID())
+	pair.listener.mu.Unlock()
+	if err := pair.client.Ping(); err != nil {
+		t.Fatal(err)
+	}
+	cause := waitHandlerClosed(t, pair.clientHandler, 2*time.Second)
+	if !errors.Is(cause, ErrSessionReset) {
+		t.Fatalf("the client closed with %v", cause)
+	}
+	if resets := pair.client.Stats().SessionResets; resets == 0 {
+		t.Fatal("the client did not count the session reset")
+	}
+	if pair.listener.Stats().UnknownCID == 0 {
+		t.Fatal("the listener did not count the unknown cid")
+	}
+	pair.server.abortWithCause(net.ErrClosed)
+	waitChanClosed(pair.server.Done(), 2*time.Second)
+}
+
+func TestSessionResetHintNeedsThePeerCID(t *testing.T) {
+	testLeakCheck(t)
+	pair := setupPair(t, setupOptions{})
+	packet, err := wire.AppendSessionReset(nil, wire.CID{Bytes: [8]byte{9, 9, 9, 9, 9, 9, 9, 9}, Len: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = pair.serverSocket.WriteTo(packet, pair.client.LocalAddr()); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 2*time.Second, func() bool {
+		return pair.client.Stats().LateHandshake >= 1
+	}, "a hint for another connection id was not ignored")
+	if pair.client.Context().Err() != nil {
+		t.Fatal("a hint for another connection id closed the connection")
+	}
+}
+
 func TestListenerHandlerRefusalDoesNotCreateConnection(t *testing.T) {
 	testLeakCheck(t)
 	credential := handshake.NewCredential("refused password")

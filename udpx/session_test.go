@@ -838,6 +838,103 @@ func TestSessionReconnectsAfterClose(t *testing.T) {
 	readTestPayload(t, serverConn.conn, 6)
 }
 
+func TestClientRehandshakesAfterServerForgetsSession(t *testing.T) {
+	leakcheck.Check(t)
+	ctx := testContext(t, 20*time.Second)
+	socket, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := M.SocksaddrFromNet(socket.LocalAddr())
+	startService := func(handler ServiceHandler, socket net.PacketConn) *Service[int] {
+		service, err := NewService[int](ServiceOptions{Context: ctx, Handler: handler})
+		if err != nil {
+			t.Fatal(err)
+		}
+		service.UpdateUsers([]UserEntry[int]{{User: 0, Password: "password"}})
+		if err = service.Start(socket); err != nil {
+			t.Fatal(err)
+		}
+		return service
+	}
+	firstHandler := newTestHandler()
+	firstService := startService(firstHandler, socket)
+	t.Cleanup(func() {
+		_ = firstService.Close()
+		_ = socket.Close()
+	})
+	dialer := &countingDialer{server: server}
+	client := newTestClient(t, ctx, dialer, server, "password", "")
+
+	first, err := client.DialConn(ctx, M.ParseSocksaddr("example.com:80"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	serverConn := firstHandler.connection(t, ctx)
+	if _, err = first.Write([]byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	readTestPayload(t, serverConn.conn, 5)
+
+	// The server restarts on the same address: every session it held is gone.
+	if err = firstService.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = socket.Close(); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := net.ListenPacket("udp", server.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = restarted.Close()
+	})
+	secondHandler := newTestHandler()
+	secondService := startService(secondHandler, restarted)
+	t.Cleanup(func() {
+		_ = secondService.Close()
+	})
+
+	// Traffic on the forgotten session makes the server answer with a
+	// stateless hint, so the client re-handshakes without waiting for its
+	// probe timeout.
+	if _, err = first.Write([]byte("again")); err != nil && !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 2*time.Second, func() bool {
+		return dialer.calls.Load() >= 2
+	}, "the client did not re-handshake after the session reset")
+	second, err := client.DialConn(ctx, M.ParseSocksaddr("example.com:81"))
+	if err != nil {
+		t.Fatalf("the client did not dial the restarted server: %v", err)
+	}
+	defer second.Close()
+	secondConn := secondHandler.connection(t, ctx)
+	if secondConn.destination.String() != "example.com:81" {
+		t.Fatalf("the restarted service was asked for %v", secondConn.destination)
+	}
+	if _, err = second.Write([]byte("fresh")); err != nil {
+		t.Fatal(err)
+	}
+	readTestPayload(t, secondConn.conn, 5)
+}
+
+func waitForCondition(t *testing.T, timeout time.Duration, condition func() bool, message string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		if condition() {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal(message)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 type countingDialer struct {
 	server M.Socksaddr
 	gate   chan struct{}

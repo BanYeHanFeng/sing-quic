@@ -205,7 +205,25 @@ func (c *Client) forgetSession(current *session) {
 	if c.session == current {
 		c.session = nil
 	}
+	generation := c.generation
+	closed := c.closed
 	c.access.Unlock()
+	if closed || !errors.Is(current.closeCause(), engine.ErrSessionReset) {
+		return
+	}
+	// The server does not know this session anymore: hand a fresh one to the
+	// next request instead of making it wait for a handshake.
+	go c.prewarmSession(generation)
+}
+
+func (c *Client) prewarmSession(generation uint64) {
+	outcome := c.dialGroup.DoChan(strconv.FormatUint(generation, 10), func() (any, error) {
+		return c.dialSession(generation)
+	})
+	select {
+	case <-outcome:
+	case <-c.ctx.Done():
+	}
 }
 
 func dialElapsed(start time.Time) time.Duration {

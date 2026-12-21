@@ -222,6 +222,12 @@ func (s *session) dissociate(id uint32) {
 	}
 }
 
+func (s *session) closeCause() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closeErr
+}
+
 func (s *session) live() bool {
 	select {
 	case <-s.done:

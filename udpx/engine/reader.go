@@ -67,6 +67,9 @@ func (c *Conn) decodeInbound(batch *inboundBatch, path *Path, datagram []byte, s
 		return
 	}
 	if datagram[0]&0x80 != 0 {
+		if c.handleSessionReset(datagram) {
+			return
+		}
 		c.statsLateHandshake.Add(1)
 		c.tracePacketDropped(0, len(datagram), "late_handshake")
 		return
@@ -94,6 +97,25 @@ func (c *Conn) decodeInbound(batch *inboundBatch, path *Path, datagram []byte, s
 		generation: path.Generation,
 		arrival:    arrival,
 	})
+}
+
+// handleSessionReset accepts the stateless hint of a peer that does not know
+// the connection ID we address it with. The session cannot be revived, so it
+// closes right away and lets the caller re-handshake instead of paying for a
+// probe timeout.
+func (c *Conn) handleSessionReset(datagram []byte) bool {
+	header, _, err := wire.ParseLongHeader(datagram)
+	if err != nil || header.Type != wire.HandshakeSessionReset {
+		return false
+	}
+	if !c.initiator || header.CID != c.peerID {
+		return false
+	}
+	if c.statsSessionResets.Add(1) == 1 {
+		c.logDebug("peer does not know the session anymore")
+	}
+	c.abortWithCause(ErrSessionReset)
+	return true
 }
 
 func (c *Conn) enqueueInbound(packet inboundPacket) {
