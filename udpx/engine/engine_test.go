@@ -582,6 +582,31 @@ func TestPathFailureWithoutNewPathClosesConnection(t *testing.T) {
 	}
 }
 
+func TestPathFailureWithoutNewPathKeepsServerConnection(t *testing.T) {
+	testLeakCheck(t)
+	pair := setupPair(t, setupOptions{})
+	path := newMockPacketConn(nil, nil)
+	path.remoteAddr = pair.clientSocket.LocalAddr()
+	path.setWriteFn(func([]udpio.Packet) (int, error) {
+		return 0, syscall.ENETUNREACH
+	})
+	if err := pair.server.SetPath(path, pair.clientSocket.LocalAddr()); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 2*time.Second, func() bool {
+		return pair.server.Stats().PathSwitches == 1
+	}, "server path switch was not applied")
+	if err := pair.server.Ping(); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 2*time.Second, func() bool {
+		return pair.server.Stats().WriteErrors >= 1
+	}, "server write error was not recorded")
+	if pair.server.Context().Err() != nil {
+		t.Fatal("path failure closed a server connection without a replacement path")
+	}
+}
+
 func TestReadErrorRecoversThroughNewPath(t *testing.T) {
 	testLeakCheck(t)
 	path1 := newMockPacketConn(nil, nil)

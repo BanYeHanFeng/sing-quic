@@ -39,24 +39,6 @@ type Listener struct {
 	statsUnknownCID atomic.Uint64
 }
 
-type streamCloseReporter interface {
-	SetStreamCloseHandler(handler func(remote net.Addr, cause error))
-}
-
-func findStreamCloseReporter(socket net.PacketConn) streamCloseReporter {
-	for socket != nil {
-		if reporter, loaded := socket.(streamCloseReporter); loaded {
-			return reporter
-		}
-		wrapped, loaded := socket.(interface{ Upstream() any })
-		if !loaded {
-			return nil
-		}
-		socket, _ = wrapped.Upstream().(net.PacketConn)
-	}
-	return nil
-}
-
 func Listen(socket net.PacketConn, verifier handshake.Verifier, config Config, deps Dependencies) (*Listener, error) {
 	if socket == nil {
 		return nil, E.New("missing socket")
@@ -83,9 +65,6 @@ func Listen(socket net.PacketConn, verifier handshake.Verifier, config Config, d
 		readDone: make(chan struct{}),
 	}
 	go listener.readLoop()
-	if reporter := findStreamCloseReporter(socket); reporter != nil {
-		reporter.SetStreamCloseHandler(listener.handleStreamClosed)
-	}
 	return listener, nil
 }
 
@@ -369,20 +348,4 @@ func (l *Listener) rejectLocked(clientID wire.CID, now time.Time) {
 		delete(l.rejected, oldestID)
 	}
 	l.rejected[clientID] = now.Add(handshake.DefaultResponseTTL)
-}
-
-func (l *Listener) handleStreamClosed(remote net.Addr, cause error) {
-	l.mu.Lock()
-	var conns []*Conn
-	for id, conn := range l.conns {
-		if !sameAddr(conn.RemoteAddr(), remote) {
-			continue
-		}
-		delete(l.conns, id)
-		conns = append(conns, conn)
-	}
-	l.mu.Unlock()
-	for _, conn := range conns {
-		conn.abortWithCause(cause)
-	}
 }

@@ -388,10 +388,14 @@ func (c *clientConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		flags:   flags,
 		payload: p,
 	})
-	c.sndNext += uint32(len(p))
 	c.mu.Unlock()
 	sent, err := c.socket.sendFrames(segments)
 	c.sendSegments = segments[:0]
+	if sent > 0 {
+		c.mu.Lock()
+		c.sndNext += uint32(len(p))
+		c.mu.Unlock()
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -436,6 +440,7 @@ func (c *clientConn) WritePackets(packets []udpio.Packet) (int, error) {
 			return written, err
 		}
 		segments := c.sendSegments[:0]
+		nextSeq := c.sndNext
 		for index := range valid {
 			data := pending[index].Data
 			flags := tcpFlagACK
@@ -445,16 +450,25 @@ func (c *clientConn) WritePackets(packets []udpio.Packet) (int, error) {
 			segments = append(segments, segmentSpec{
 				src:     c.local,
 				dst:     c.remote,
-				seq:     c.sndNext,
+				seq:     nextSeq,
 				ack:     c.sequence.next,
 				flags:   flags,
 				payload: data,
 			})
-			c.sndNext += uint32(len(data))
+			nextSeq += uint32(len(data))
 		}
 		c.sendSegments = segments[:0]
 		c.mu.Unlock()
 		sent, sendErr := c.socket.sendFrames(segments)
+		if sent > 0 {
+			sentBytes := uint32(0)
+			for index := range min(sent, len(segments)) {
+				sentBytes += uint32(len(segments[index].payload))
+			}
+			c.mu.Lock()
+			c.sndNext += sentBytes
+			c.mu.Unlock()
+		}
 		c.sendMu.Unlock()
 		written += sent
 		if sendErr != nil {

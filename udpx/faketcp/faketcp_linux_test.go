@@ -18,7 +18,6 @@ import (
 
 	"github.com/sagernet/sing-quic/udpx/engine"
 	"github.com/sagernet/sing-quic/udpx/handshake"
-	"github.com/sagernet/sing-quic/udpx/udpio"
 )
 
 func requireRoot(t *testing.T) {
@@ -595,7 +594,7 @@ func TestUDPXOverFakeTCPIPv6(t *testing.T) {
 }
 
 //nolint:paralleltest // raw socket tests share process-wide port state
-func TestUDPXEndsWhenFakeTCPPeerCloses(t *testing.T) {
+func TestUDPXEndsAfterTimeoutWhenFakeTCPPeerCloses(t *testing.T) {
 	serverPort := pickFreePort(t)
 	listenerConn, err := Listen(ListenOptions{
 		ListenAddr: netip.MustParseAddr("127.0.0.1"),
@@ -609,7 +608,7 @@ func TestUDPXEndsWhenFakeTCPPeerCloses(t *testing.T) {
 
 	credential := handshake.NewCredential("password")
 	serverHandler := newUDPXTestHandler()
-	udpxListener, err := engine.Listen(listenerConn, udpxTestVerifier{credential: credential}, engine.Config{MTU: 1452}, engine.Dependencies{
+	udpxListener, err := engine.Listen(listenerConn, udpxTestVerifier{credential: credential}, engine.Config{MTU: 1452, IdleTimeout: 500 * time.Millisecond}, engine.Dependencies{
 		NewHandler: func(*engine.Conn) engine.Handler { return serverHandler },
 	})
 	if err != nil {
@@ -649,14 +648,14 @@ func TestUDPXEndsWhenFakeTCPPeerCloses(t *testing.T) {
 	_ = fakeClient.Close()
 	select {
 	case cause := <-serverHandler.closed:
-		if !errors.Is(cause, udpio.ErrStreamClosed) {
+		if !errors.Is(cause, engine.ErrIdleTimeout) && !errors.Is(cause, engine.ErrProbeTimeout) {
 			t.Fatalf("the session ended with %v", cause)
 		}
 		if !engine.IsNormalClose(cause) {
-			t.Fatalf("a closed fake TCP flow was reported as a failure: %v", cause)
+			t.Fatalf("a silent fake TCP peer was reported as a failure: %v", cause)
 		}
 	case <-ctx.Done():
-		t.Fatal("the server did not end the session when the fake TCP flow closed")
+		t.Fatal("the server did not time out after the fake TCP flow closed")
 	}
 }
 
@@ -738,5 +737,192 @@ func TestUDPXOverFakeTCPBulkStream(t *testing.T) {
 	}
 	if !bytes.Equal(received, payload) {
 		t.Fatal("the bulk download arrived corrupted")
+	}
+}
+
+type pathMigrationHandler struct {
+	datagrams chan []byte
+	closed    chan error
+}
+
+func newPathMigrationHandler() *pathMigrationHandler {
+	return &pathMigrationHandler{
+		datagrams: make(chan []byte, 16),
+		closed:    make(chan error, 1),
+	}
+}
+
+func (h *pathMigrationHandler) OnDatagram(_ *engine.Conn, data []byte) {
+	select {
+	case h.datagrams <- append([]byte(nil), data...):
+	default:
+	}
+}
+
+func (h *pathMigrationHandler) OnStream(*engine.Conn, *engine.Stream) {}
+
+func (h *pathMigrationHandler) OnClose(_ *engine.Conn, cause error) {
+	select {
+	case h.closed <- cause:
+	default:
+	}
+}
+
+//nolint:paralleltest // raw socket tests share process-wide port state
+func TestUDPXOverFakeTCPMigratesPath(t *testing.T) {
+	requireRoot(t)
+	serverPort := pickFreePort(t)
+	listenerConn, err := Listen(ListenOptions{
+		ListenAddr: netip.MustParseAddr("127.0.0.1"),
+		Port:       serverPort,
+	})
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer listenerConn.Close()
+	listenerConn.(*Listener).ignoreReset.Store(true)
+
+	credential := handshake.NewCredential("password")
+	serverHandler := newPathMigrationHandler()
+	var serverConn *engine.Conn
+	udpxListener, err := engine.Listen(listenerConn, udpxTestVerifier{credential: credential}, engine.Config{MTU: 1452}, engine.Dependencies{
+		NewHandler: func(conn *engine.Conn) engine.Handler {
+			serverConn = conn
+			return serverHandler
+		},
+	})
+	if err != nil {
+		t.Fatalf("udpx listen: %v", err)
+	}
+	defer udpxListener.Close()
+
+	serverAddress := netip.MustParseAddrPort("127.0.0.1:" + strconv.Itoa(int(serverPort)))
+	dialFake := func() net.PacketConn {
+		conn, dialErr := Dial(context.Background(), ClientOptions{
+			Server:        serverAddress,
+			Local:         netip.MustParseAddr("127.0.0.1"),
+			SourcePortMin: 20220,
+			SourcePortMax: 20239,
+		})
+		if dialErr != nil {
+			t.Fatalf("dial fake TCP: %v", dialErr)
+		}
+		conn.(*clientConn).ignoreReset.Store(true)
+		return conn
+	}
+	firstPath := dialFake()
+	clientHandler := newUDPXTestHandler()
+	client, err := engine.Dial(context.Background(), firstPath, firstPath.(*clientConn).RemoteAddr(), credential, engine.Config{MTU: 1452}, engine.Dependencies{
+		NewHandler: func(*engine.Conn) engine.Handler { return clientHandler },
+		NewPath: func() (net.PacketConn, net.Addr, error) {
+			time.Sleep(200 * time.Millisecond)
+			conn := dialFake()
+			return conn, conn.(*clientConn).RemoteAddr(), nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("udpx dial: %v", err)
+	}
+	defer client.CloseWithError(nil)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	if err = client.SendDatagram([]byte("before migration")); err != nil {
+		t.Fatalf("send datagram before migration: %v", err)
+	}
+	select {
+	case data := <-serverHandler.datagrams:
+		if string(data) != "before migration" {
+			t.Fatalf("server datagram %q", data)
+		}
+	case <-ctx.Done():
+		t.Fatal("server did not receive the datagram before migration")
+	}
+
+	if err = firstPath.Close(); err != nil {
+		t.Fatalf("close first path: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for client.Stats().PathSwitches < 1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("client did not migrate to a new path, switches %d", client.Stats().PathSwitches)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	select {
+	case cause := <-serverHandler.closed:
+		t.Fatalf("server closed the udpx session when the old fake TCP path ended: %v", cause)
+	default:
+	}
+
+	if err = client.SendDatagram([]byte("after migration")); err != nil {
+		t.Fatalf("send datagram after migration: %v", err)
+	}
+	select {
+	case data := <-serverHandler.datagrams:
+		if string(data) != "after migration" {
+			t.Fatalf("server datagram after migration %q", data)
+		}
+	case <-ctx.Done():
+		t.Fatal("server did not receive the datagram after migration")
+	}
+	if err = serverConn.SendDatagram([]byte("server reply")); err != nil {
+		t.Fatalf("send server reply: %v", err)
+	}
+	select {
+	case data := <-clientHandler.datagrams:
+		if string(data) != "server reply" {
+			t.Fatalf("client datagram %q", data)
+		}
+	case <-ctx.Done():
+		t.Fatal("client did not receive the datagram after migration")
+	}
+	select {
+	case cause := <-serverHandler.closed:
+		t.Fatalf("server closed the udpx session after migration: %v", cause)
+	default:
+	}
+}
+
+//nolint:paralleltest // raw socket tests share process-wide port state
+func TestClientSequenceDoesNotAdvanceOnSendFailure(t *testing.T) {
+	requireRoot(t)
+	serverAddr := netip.MustParseAddrPort("127.0.0.1:" + strconv.Itoa(int(pickFreePort(t))))
+	client, err := Dial(context.Background(), ClientOptions{
+		Server:        serverAddr,
+		Local:         netip.MustParseAddr("127.0.0.1"),
+		SourcePortMin: 20240,
+		SourcePortMax: 20259,
+	})
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer client.Close()
+	conn := client.(*clientConn)
+	conn.ignoreReset.Store(true)
+	conn.mu.Lock()
+	conn.state = clientStateHandshaking
+	conn.localISN = 1000
+	conn.sndNext = 1001
+	conn.mu.Unlock()
+	serverEndpoint := netip.AddrPortFrom(serverAddr.Addr(), serverAddr.Port())
+	synAck := buildSegment(serverEndpoint, conn.local, 5000, 1001, tcpFlagSYN|tcpFlagACK, handshakeOptions, nil)
+	conn.handlePacket(synAck)
+	conn.mu.Lock()
+	established := conn.state == clientStateEstablished
+	before := conn.sndNext
+	conn.mu.Unlock()
+	if !established {
+		t.Fatal("fake TCP handshake did not complete")
+	}
+	conn.socket.close()
+	if _, err = conn.WriteTo(make([]byte, maxSegmentPayloadFor(serverAddr.Addr())), conn.remoteAddr); err == nil {
+		t.Fatal("write on a closed raw socket succeeded")
+	}
+	conn.mu.Lock()
+	after := conn.sndNext
+	conn.mu.Unlock()
+	if after != before {
+		t.Fatalf("failed send advanced the sequence by %d bytes", after-before)
 	}
 }

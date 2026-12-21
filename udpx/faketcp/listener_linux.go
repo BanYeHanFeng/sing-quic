@@ -56,7 +56,6 @@ type Listener struct {
 	streams     map[streamKey]*serverStream
 	halfOpen    map[streamKey]*serverStream
 	synRates    map[netip.Addr]*synBucket
-	streamClose func(remote net.Addr, cause error)
 	closeOnce   sync.Once
 	closeCh     chan struct{}
 }
@@ -154,24 +153,7 @@ func (l *Listener) sweepLoop() {
 	}
 }
 
-func (l *Listener) SetStreamCloseHandler(handler func(remote net.Addr, cause error)) {
-	l.mu.Lock()
-	l.streamClose = handler
-	l.mu.Unlock()
-}
-
-func (l *Listener) notifyStreamClosed(stream *serverStream, reason string) {
-	l.mu.Lock()
-	handler := l.streamClose
-	l.mu.Unlock()
-	if handler == nil {
-		return
-	}
-	handler(stream.remoteAddr, E.Cause(udpio.ErrStreamClosed, "faketcp: ", reason))
-}
-
 func (l *Listener) sweep(now time.Time) {
-	var expired []*serverStream
 	l.mu.Lock()
 	for key, stream := range l.halfOpen {
 		if now.Sub(stream.createdAt) >= streamHandshakeTimeout {
@@ -184,7 +166,6 @@ func (l *Listener) sweep(now time.Time) {
 			stream.closed = true
 			l.sendFinLocked(stream)
 			delete(l.streams, key)
-			expired = append(expired, stream)
 		}
 	}
 	for addr, bucket := range l.synRates {
@@ -193,9 +174,6 @@ func (l *Listener) sweep(now time.Time) {
 		}
 	}
 	l.mu.Unlock()
-	for _, stream := range expired {
-		l.notifyStreamClosed(stream, "stream expired")
-	}
 }
 
 func (l *Listener) allowSynLocked(addr netip.Addr, now time.Time) bool {
@@ -234,43 +212,40 @@ func (l *Listener) handleRawPacket(data []byte, owner *rawBuffer, arrivalIndex u
 		)
 	}
 	l.mu.Lock()
-	stream, closeReason, retained := l.handleSegmentLocked(seg, owner, now)
+	retained := l.handleSegmentLocked(seg, owner, now)
 	l.mu.Unlock()
-	if stream != nil {
-		l.notifyStreamClosed(stream, closeReason)
-	}
 	return retained
 }
 
-func (l *Listener) handleSegmentLocked(seg segment, owner *rawBuffer, now time.Time) (*serverStream, string, bool) {
+func (l *Listener) handleSegmentLocked(seg segment, owner *rawBuffer, now time.Time) bool {
 	if l.closed {
-		return nil, "", false
+		return false
 	}
 	key := streamKey{addr: seg.src.Addr().Unmap().WithZone(""), port: seg.src.Port()}
 	if seg.flags&tcpFlagSYN != 0 && seg.flags&tcpFlagACK == 0 {
 		l.handleSynLocked(key, seg, now)
-		return nil, "", false
+		return false
 	}
 	stream, loaded := l.streams[key]
 	if !loaded {
 		stream, loaded = l.halfOpen[key]
 		if !loaded {
-			return nil, "", false
+			return false
 		}
 	}
 	if seg.flags&tcpFlagRST != 0 {
 		if l.ignoreReset.Load() {
-			return nil, "", false
+			return false
 		}
 		stream.closed = true
 		delete(l.streams, key)
 		delete(l.halfOpen, key)
-		return stream, "peer reset", false
+		return false
 	}
 	stream.lastSeen = now
 	if !stream.established {
 		if seg.flags&tcpFlagACK == 0 || seg.ack != stream.localISN+1 {
-			return nil, "", false
+			return false
 		}
 		delete(l.halfOpen, key)
 		l.streams[key] = stream
@@ -292,9 +267,8 @@ func (l *Listener) handleSegmentLocked(seg segment, owner *rawBuffer, now time.T
 		stream.closed = true
 		delete(l.streams, key)
 		delete(l.halfOpen, key)
-		return stream, "peer closed", retained
 	}
-	return nil, "", retained
+	return retained
 }
 
 func (l *Listener) handleSynLocked(key streamKey, seg segment, now time.Time) {
@@ -448,7 +422,7 @@ func (l *Listener) writeBatch(remote netip.AddrPort, packets []udpio.Packet) (in
 	stream, loaded := l.streams[key]
 	if !loaded {
 		l.mu.Unlock()
-		return 0, E.Cause(udpio.ErrStreamClosed, "faketcp: no stream for ", packets[0].Addr)
+		return valid, sizeErr
 	}
 	l.mu.Unlock()
 	stream.sendMu.Lock()
@@ -460,10 +434,11 @@ func (l *Listener) writeBatch(remote netip.AddrPort, packets []udpio.Packet) (in
 	}
 	if stream.closed {
 		l.mu.Unlock()
-		return 0, E.Cause(udpio.ErrStreamClosed, "faketcp: stream closed")
+		return valid, sizeErr
 	}
 	segments := stream.sendSegments[:0]
 	src := netip.AddrPortFrom(stream.localIP, l.port)
+	nextSeq := stream.sndNext
 	for index := range valid {
 		data := packets[index].Data
 		flags := tcpFlagACK
@@ -473,17 +448,28 @@ func (l *Listener) writeBatch(remote netip.AddrPort, packets []udpio.Packet) (in
 		segments = append(segments, segmentSpec{
 			src:     src,
 			dst:     remote,
-			seq:     stream.sndNext,
+			seq:     nextSeq,
 			ack:     stream.sequence.next,
 			flags:   flags,
 			payload: data,
 		})
-		stream.sndNext += uint32(len(data))
+		nextSeq += uint32(len(data))
 	}
 	stream.lastSeen = time.Now()
 	stream.sendSegments = segments[:0]
 	l.mu.Unlock()
 	sent, err := socket.sendFrames(segments)
+	if sent > 0 {
+		sentBytes := uint32(0)
+		for index := range min(sent, len(segments)) {
+			sentBytes += uint32(len(segments[index].payload))
+		}
+		l.mu.Lock()
+		if !l.closed {
+			stream.sndNext += sentBytes
+		}
+		l.mu.Unlock()
+	}
 	if err != nil {
 		return sent, err
 	}

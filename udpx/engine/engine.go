@@ -1178,7 +1178,10 @@ func (c *Conn) handleWriteResult(res writeResult, now time.Time) {
 		c.beginClose(cause, notify, now)
 		return
 	}
-	if isPathFailure(err) && c.deps.NewPath != nil {
+	if isPathFailure(err) {
+		if c.deps.NewPath == nil {
+			return
+		}
 		if c.recoverPath(res.batch.path, now) {
 			return
 		}
@@ -1199,7 +1202,10 @@ func (c *Conn) handleReadError(ev readError, now time.Time) {
 	if current == nil || ev.generation != current.Generation {
 		return
 	}
-	if isPathFailure(ev.err) && c.deps.NewPath != nil {
+	if isPathFailure(ev.err) {
+		if c.deps.NewPath == nil {
+			return
+		}
 		if c.recoverPath(current, now) {
 			return
 		}
