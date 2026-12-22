@@ -122,6 +122,10 @@ type plainConn struct {
 	buffer []byte
 }
 
+func (c *plainConn) MaxPayload(remote net.Addr) int {
+	return maxPayloadOf(c.PacketConn, remote)
+}
+
 func newPlain(conn net.PacketConn) *plainConn {
 	return &plainConn{
 		PacketConn: conn,

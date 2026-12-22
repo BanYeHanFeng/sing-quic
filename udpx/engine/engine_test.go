@@ -426,7 +426,6 @@ func TestWriteFailureMessageTooLongReducesMTU(t *testing.T) {
 	if err := pair.client.SetPath(mock, pair.serverAddr); err != nil {
 		t.Fatal(err)
 	}
-	initialMTU := pair.client.MTU()
 	if _, err = stream.Write(testStreamPayload(16 * 1024)); err != nil {
 		t.Fatal(err)
 	}
@@ -434,7 +433,7 @@ func TestWriteFailureMessageTooLongReducesMTU(t *testing.T) {
 		return pair.client.Stats().MessageTooLong >= 1
 	}, "message too long write error was not handled")
 	waitFor(t, 2*time.Second, func() bool {
-		return pair.client.MTU() < initialMTU
+		return pair.client.MTU() == pathMTU
 	}, "mtu was not reduced")
 	if pair.client.Context().Err() != nil {
 		t.Fatal("message too long closed the connection")

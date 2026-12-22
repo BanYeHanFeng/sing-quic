@@ -35,12 +35,17 @@ type clientConn struct {
 	handshakeTimeout time.Duration
 	ctx              context.Context
 	ignoreReset      atomic.Bool
+	synKey           []byte
+	pathMTU          int
+	maxPayload       int
+	mss              uint16
 	mu               sync.Mutex
 	sendMu           sync.Mutex
 	state            clientState
 	localISN         uint32
 	sndNext          uint32
 	sequence         sequenceState
+	window           tcpWindow
 	handshakeErr     error
 	handshakeDone    chan struct{}
 	handshakeEnded   bool
@@ -72,6 +77,9 @@ func Dial(ctx context.Context, options ClientOptions) (net.PacketConn, error) {
 		if options.RoutingMark == 0 {
 			options.RoutingMark = route.RoutingMark
 		}
+		if options.PathMTU == 0 {
+			options.PathMTU = route.PathMTU
+		}
 	}
 	if !localAddr.Is4() && !localAddr.Is6() {
 		return nil, ErrUnsupported
@@ -79,6 +87,12 @@ func Dial(ctx context.Context, options ClientOptions) (net.PacketConn, error) {
 	if localAddr.Is4() != serverAddr.Is4() {
 		return nil, E.New("faketcp: local address ", localAddr, " does not match server ", serverAddr)
 	}
+	pathMTU := options.PathMTU
+	if pathMTU == 0 {
+		pathMTU = queryPathMTU(localAddr, serverAddr, options.BindInterface, options.RoutingMark)
+	}
+	pathMTU = clampPathMTU(serverAddr, pathMTU)
+	maxPayload := segmentPayloadLimit(serverAddr, pathMTU)
 	sourcePort, err := allocateSourcePort(options.SourcePortMin, options.SourcePortMax)
 	if err != nil {
 		return nil, err
@@ -108,6 +122,10 @@ func Dial(ctx context.Context, options ClientOptions) (net.PacketConn, error) {
 		queue:            newPacketQueue(clientQueueLimit),
 		handshakeTimeout: resolveHandshakeTimeout(options.HandshakeTimeout),
 		ctx:              ctx,
+		synKey:           append([]byte(nil), options.SynKey...),
+		pathMTU:          pathMTU,
+		maxPayload:       maxPayload,
+		mss:              uint16(maxPayload),
 		handshakeDone:    make(chan struct{}),
 		sendSegments:     make([]segmentSpec, 0, 32),
 	}
@@ -115,6 +133,13 @@ func Dial(ctx context.Context, options ClientOptions) (net.PacketConn, error) {
 		return conn.handleRawPacket(data, owner, 0)
 	})
 	return conn, nil
+}
+
+func (c *clientConn) initialISN() uint32 {
+	if len(c.synKey) > 0 {
+		return NewSynToken(c.synKey, time.Now(), uint16(randomUint32()))
+	}
+	return randomUint32()
 }
 
 func (c *clientConn) ensureEstablished() error {
@@ -137,8 +162,9 @@ func (c *clientConn) ensureEstablished() error {
 		return c.waitHandshake(done, deadline)
 	case clientStateInit:
 		c.state = clientStateHandshaking
-		c.localISN = randomUint32()
+		c.localISN = c.initialISN()
 		c.sndNext = c.localISN + 1
+		c.window = newTCPWindow(clientStackProfile, c.localISN)
 		deadline := time.Now().Add(c.handshakeTimeout)
 		if contextDeadline, loaded := c.ctx.Deadline(); loaded && contextDeadline.Before(deadline) {
 			deadline = contextDeadline
@@ -174,19 +200,15 @@ func (c *clientConn) waitHandshake(done chan struct{}, deadline time.Time) error
 }
 
 func (c *clientConn) handshakeLoop(done chan struct{}, deadline time.Time) {
-	c.mu.Lock()
-	localISN := c.localISN
-	c.mu.Unlock()
 	sendSyn := func() error {
-		var segment [1]segmentSpec
-		segment[0] = segmentSpec{
-			src:     c.local,
-			dst:     c.remote,
-			seq:     localISN,
-			flags:   tcpFlagSYN,
-			options: handshakeOptions,
+		c.mu.Lock()
+		if c.state != clientStateHandshaking {
+			c.mu.Unlock()
+			return nil
 		}
-		sent, err := c.socket.sendFrames(segment[:])
+		segment := c.nextSegmentLocked(tcpFlagSYN, c.localISN, 0, nil, clientSynOptions(c.mss))
+		c.mu.Unlock()
+		sent, err := c.socket.sendFrames([]segmentSpec{segment})
 		if err != nil {
 			return err
 		}
@@ -222,16 +244,21 @@ func (c *clientConn) handshakeLoop(done chan struct{}, deadline time.Time) {
 	}
 }
 
-func (c *clientConn) sendSegment(seq, ack uint32, flags uint8, payload []byte) error {
-	var segments [1]segmentSpec
-	segments[0] = segmentSpec{
+func (c *clientConn) nextSegmentLocked(flags uint8, seq, ack uint32, payload, options []byte) segmentSpec {
+	return segmentSpec{
 		src:     c.local,
 		dst:     c.remote,
 		seq:     seq,
 		ack:     ack,
 		flags:   flags,
+		header:  c.window.nextHeader(flags, false, options),
 		payload: payload,
 	}
+}
+
+func (c *clientConn) sendControlLocked(seq, ack uint32, flags uint8, payload []byte) error {
+	var segments [1]segmentSpec
+	segments[0] = c.nextSegmentLocked(flags, seq, ack, payload, nil)
 	sent, err := c.socket.sendFrames(segments[:])
 	if err != nil {
 		return err
@@ -257,7 +284,7 @@ func (c *clientConn) handleRawPacket(data []byte, owner *rawBuffer, _ uint32) bo
 	c.mu.Lock()
 	if seg.flags&tcpFlagRST != 0 {
 		if !c.ignoreReset.Load() {
-			c.failStateLocked(wrapClosed("connection reset"))
+			c.handleResetLocked(seg)
 		}
 		c.mu.Unlock()
 		return false
@@ -271,23 +298,27 @@ func (c *clientConn) handleRawPacket(data []byte, owner *rawBuffer, _ uint32) bo
 			c.mu.Unlock()
 			return false
 		}
+		c.window.negotiate(parseSynOptions(seg.options))
 		c.sequence.next = seg.seq + 1
 		c.state = clientStateEstablished
 		c.endHandshakeLocked(nil)
-		if err := c.sendSegment(c.sndNext, c.sequence.next, tcpFlagACK, nil); err != nil {
+		if err := c.sendControlLocked(c.sndNext, c.sequence.next, tcpFlagACK, nil); err != nil {
 			c.failStateLocked(wrapSendError(err, "send ACK"))
 		}
 		c.mu.Unlock()
 		return false
 	case clientStateEstablished:
-		if seg.flags&tcpFlagSYN != 0 && seg.flags&tcpFlagACK != 0 {
-			_ = c.sendSegment(c.sndNext, c.sequence.next, tcpFlagACK, nil)
+		if seg.flags&tcpFlagSYN != 0 {
+			if c.window.inReceiveWindow(seg.seq, c.sequence.next) {
+				_ = c.sendControlLocked(c.sndNext, c.sequence.next, tcpFlagACK, nil)
+			}
 			c.mu.Unlock()
 			return false
 		}
 		var payload []byte
 		if len(seg.payload) > 0 {
 			c.sequence.advance(seg.seq, len(seg.payload))
+			c.window.arrived(len(seg.payload))
 			if owner != nil {
 				payload = seg.payload
 			} else {
@@ -312,6 +343,22 @@ func (c *clientConn) handleRawPacket(data []byte, owner *rawBuffer, _ uint32) bo
 	}
 	c.mu.Unlock()
 	return false
+}
+
+func (c *clientConn) handleResetLocked(seg segment) {
+	switch c.state {
+	case clientStateHandshaking:
+		if seg.flags&tcpFlagACK != 0 && seg.ack == c.localISN+1 {
+			c.failStateLocked(wrapClosed("connection reset"))
+		}
+	case clientStateEstablished:
+		switch c.window.checkReset(seg.seq, c.sequence.next) {
+		case resetExact:
+			c.failStateLocked(wrapClosed("connection reset"))
+		case resetChallenge:
+			_ = c.sendControlLocked(c.sndNext, c.sequence.next, tcpFlagACK, nil)
+		}
+	}
 }
 
 func (c *clientConn) endHandshakeLocked(err error) {
@@ -358,8 +405,8 @@ func wrapSendError(err error, operation string) error {
 }
 
 func (c *clientConn) WriteTo(p []byte, addr net.Addr) (int, error) {
-	if maxPayload := maxSegmentPayloadFor(c.remote.Addr()); len(p) > maxPayload {
-		return 0, E.Cause(syscall.EMSGSIZE, "faketcp: payload of ", len(p), " bytes exceeds ", maxPayload)
+	if len(p) > c.maxPayload {
+		return 0, E.Cause(syscall.EMSGSIZE, "faketcp: payload of ", len(p), " bytes exceeds ", c.maxPayload)
 	}
 	if err := c.ensureEstablished(); err != nil {
 		return 0, err
@@ -380,14 +427,7 @@ func (c *clientConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		flags |= tcpFlagPSH
 	}
 	segments := c.sendSegments[:0]
-	segments = append(segments, segmentSpec{
-		src:     c.local,
-		dst:     c.remote,
-		seq:     c.sndNext,
-		ack:     c.sequence.next,
-		flags:   flags,
-		payload: p,
-	})
+	segments = append(segments, c.nextSegmentLocked(flags, c.sndNext, c.sequence.next, p, nil))
 	c.mu.Unlock()
 	sent, err := c.socket.sendFrames(segments)
 	c.sendSegments = segments[:0]
@@ -409,15 +449,14 @@ func (c *clientConn) WritePackets(packets []udpio.Packet) (int, error) {
 	if len(packets) == 0 {
 		return 0, nil
 	}
-	maxPayload := maxSegmentPayloadFor(c.remote.Addr())
 	written := 0
 	for written < len(packets) {
 		pending := packets[written:]
 		valid := 0
 		var sizeErr error
 		for valid < len(pending) {
-			if len(pending[valid].Data) > maxPayload {
-				sizeErr = E.Cause(syscall.EMSGSIZE, "faketcp: payload of ", len(pending[valid].Data), " bytes exceeds ", maxPayload)
+			if len(pending[valid].Data) > c.maxPayload {
+				sizeErr = E.Cause(syscall.EMSGSIZE, "faketcp: payload of ", len(pending[valid].Data), " bytes exceeds ", c.maxPayload)
 				break
 			}
 			valid++
@@ -441,20 +480,14 @@ func (c *clientConn) WritePackets(packets []udpio.Packet) (int, error) {
 		}
 		segments := c.sendSegments[:0]
 		nextSeq := c.sndNext
+		ack := c.sequence.next
 		for index := range valid {
 			data := pending[index].Data
 			flags := tcpFlagACK
 			if len(data) > 0 {
 				flags |= tcpFlagPSH
 			}
-			segments = append(segments, segmentSpec{
-				src:     c.local,
-				dst:     c.remote,
-				seq:     nextSeq,
-				ack:     c.sequence.next,
-				flags:   flags,
-				payload: data,
-			})
+			segments = append(segments, c.nextSegmentLocked(flags, nextSeq, ack, data, nil))
 			nextSeq += uint32(len(data))
 		}
 		c.sendSegments = segments[:0]
@@ -496,18 +529,19 @@ func (c *clientConn) Close() error {
 	c.closeOnce.Do(func() {
 		c.mu.Lock()
 		established := c.state == clientStateEstablished
-		var seq, ack uint32
+		var fin segmentSpec
 		if established {
-			seq = c.sndNext
-			ack = c.sequence.next
+			seq := c.sndNext
+			ack := c.sequence.next
 			c.sndNext++
+			fin = c.nextSegmentLocked(tcpFlagFIN|tcpFlagACK, seq, ack, nil, nil)
 		}
 		c.state = clientStateClosed
 		c.endHandshakeLocked(net.ErrClosed)
 		c.mu.Unlock()
 		if established {
 			c.sendMu.Lock()
-			_ = c.sendSegment(seq, ack, tcpFlagFIN|tcpFlagACK, nil)
+			_, _ = c.socket.sendFrames([]segmentSpec{fin})
 			c.sendMu.Unlock()
 		}
 		c.queue.setError(net.ErrClosed)
@@ -541,4 +575,11 @@ func (c *clientConn) SyscallConn() (syscall.RawConn, error) {
 	return c.socket.syscallConn(), nil
 }
 
-var _ udpio.Conn = (*clientConn)(nil)
+func (c *clientConn) MaxPayload(net.Addr) int {
+	return c.maxPayload
+}
+
+var (
+	_ udpio.Conn           = (*clientConn)(nil)
+	_ udpio.PayloadLimiter = (*clientConn)(nil)
+)

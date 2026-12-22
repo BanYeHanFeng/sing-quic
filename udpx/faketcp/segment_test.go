@@ -15,12 +15,15 @@ func TestSegmentRoundTrip(t *testing.T) {
 	src := netip.MustParseAddrPort("192.0.2.1:20000")
 	dst := netip.MustParseAddrPort("198.51.100.2:1080")
 	payload := []byte("hello faketcp")
-	frame := buildSegment(src, dst, 0x12345678, 0x9abcdef0, tcpFlagACK|tcpFlagPSH, nil, payload)
+	frame := buildSegment(src, dst, 0x12345678, 0x9abcdef0, tcpFlagACK|tcpFlagPSH, segmentHeader{ttl: 64, ipID: 0x1234, window: 0x4321}, payload)
 	if len(frame) != ipv4HeaderLen+tcpHeaderLen+len(payload) {
 		t.Fatalf("unexpected frame length %d", len(frame))
 	}
-	if frame[0] != 0x45 || frame[8] != defaultTTL || frame[9] != ipProtocolTCP {
+	if frame[0] != 0x45 || frame[8] != 64 || frame[9] != ipProtocolTCP {
 		t.Fatalf("unexpected IPv4 header: %x", frame[:ipv4HeaderLen])
+	}
+	if binary.BigEndian.Uint16(frame[4:6]) != 0x1234 {
+		t.Fatalf("unexpected IPv4 identification %x", frame[4:6])
 	}
 	if checksumFinish(checksumAdd(0, frame[:ipv4HeaderLen])) != 0 {
 		t.Fatal("invalid IPv4 checksum")
@@ -43,6 +46,9 @@ func TestSegmentRoundTrip(t *testing.T) {
 	if parsed.flags != tcpFlagACK|tcpFlagPSH {
 		t.Fatalf("unexpected flags %x", parsed.flags)
 	}
+	if parsed.window != 0x4321 || parsed.ttl != 64 || parsed.ipID != 0x1234 {
+		t.Fatalf("unexpected header fields %+v", parsed)
+	}
 	if !bytes.Equal(parsed.payload, payload) {
 		t.Fatalf("unexpected payload %q", parsed.payload)
 	}
@@ -53,11 +59,11 @@ func TestSegmentRoundTripIPv6(t *testing.T) {
 	src := netip.MustParseAddrPort("[2001:db8::1]:20000")
 	dst := netip.MustParseAddrPort("[2001:db8::2]:1080")
 	payload := []byte("hello faketcp v6")
-	frame := buildSegment(src, dst, 0x12345678, 0x9abcdef0, tcpFlagACK|tcpFlagPSH, nil, payload)
+	frame := buildSegment(src, dst, 0x12345678, 0x9abcdef0, tcpFlagACK|tcpFlagPSH, segmentHeader{ttl: 128, window: 0x1234}, payload)
 	if len(frame) != ipv6HeaderLen+tcpHeaderLen+len(payload) {
 		t.Fatalf("unexpected frame length %d", len(frame))
 	}
-	if frame[0]>>4 != 6 || frame[6] != ipProtocolTCP || frame[7] != defaultTTL {
+	if frame[0]>>4 != 6 || frame[6] != ipProtocolTCP || frame[7] != 128 {
 		t.Fatalf("unexpected IPv6 header: %x", frame[:ipv6HeaderLen])
 	}
 	if int(binary.BigEndian.Uint16(frame[4:6])) != tcpHeaderLen+len(payload) {
@@ -88,7 +94,7 @@ func TestBuildSegmentRejectsMixedFamily(t *testing.T) {
 	if frame := buildSegment(
 		netip.MustParseAddrPort("192.0.2.1:20000"),
 		netip.MustParseAddrPort("[2001:db8::2]:1080"),
-		0, 0, tcpFlagACK, nil, nil,
+		0, 0, tcpFlagACK, segmentHeader{}, nil,
 	); frame != nil {
 		t.Fatal("mixed family segment must be rejected")
 	}
@@ -98,20 +104,101 @@ func TestSegmentHandshakeOptions(t *testing.T) {
 	t.Parallel()
 	src := netip.MustParseAddrPort("192.0.2.10:40000")
 	dst := netip.MustParseAddrPort("192.0.2.20:443")
-	frame := buildSegment(src, dst, 1000, 0, tcpFlagSYN, handshakeOptions, nil)
+	options := clientSynOptions(1460)
+	if len(options)%4 != 0 || len(options) == 0 {
+		t.Fatalf("handshake options must be 4-byte aligned, got %d", len(options))
+	}
+	frame := buildSegment(src, dst, 1000, 0, tcpFlagSYN, segmentHeader{ttl: clientTTL, window: synWindow, options: options}, nil)
 	parsed, ok := parseSegment(frame)
 	if !ok {
 		t.Fatal("failed to parse SYN")
 	}
 	dataOffset := int(frame[ipv4HeaderLen+12] >> 4)
-	if dataOffset != (tcpHeaderLen+len(handshakeOptions))/4 {
+	if dataOffset != (tcpHeaderLen+len(options))/4 {
 		t.Fatalf("unexpected data offset %d", dataOffset)
-	}
-	if len(handshakeOptions)%4 != 0 || len(handshakeOptions) == 0 {
-		t.Fatalf("handshake options must be 4-byte aligned, got %d", len(handshakeOptions))
 	}
 	if parsed.flags != tcpFlagSYN || len(parsed.payload) != 0 {
 		t.Fatalf("unexpected SYN segment %+v", parsed)
+	}
+	offer := parseSynOptions(parsed.options)
+	if offer.scale != clientWindowScale || !offer.sack {
+		t.Fatalf("client offer %+v", offer)
+	}
+	serverOptions := serverSynOptions(1460, offer)
+	if len(serverOptions)%4 != 0 {
+		t.Fatalf("server options must be aligned, got %d", len(serverOptions))
+	}
+	serverOffer := parseSynOptions(serverOptions)
+	if serverOffer.scale != serverWindowScale || !serverOffer.sack {
+		t.Fatalf("server offer %+v", serverOffer)
+	}
+	plain := parseSynOptions(serverSynOptions(1460, synOffer{scale: -1}))
+	if plain.scale != -1 || plain.sack {
+		t.Fatalf("server echoed options it was not offered: %+v", plain)
+	}
+}
+
+func TestFingerprintProfiles(t *testing.T) {
+	t.Parallel()
+	client := newTCPWindow(clientStackProfile, 0x12345678)
+	client.negotiate(parseSynOptions(serverSynOptions(1460, synOffer{scale: clientWindowScale, sack: true})))
+	syn := client.nextHeader(tcpFlagSYN, false, clientSynOptions(1460))
+	if syn.ttl != clientTTL || syn.window != synWindow {
+		t.Fatalf("client SYN header %+v", syn)
+	}
+	first := client.nextHeader(tcpFlagACK|tcpFlagPSH, false, nil)
+	if first.ttl != clientTTL || first.ipID != syn.ipID+1 {
+		t.Fatalf("client data header %+v after %+v", first, syn)
+	}
+	if first.window != uint16(clientWindow>>clientWindowScale) {
+		t.Fatalf("client window field %d, want %d", first.window, uint16(clientWindow>>clientWindowScale))
+	}
+	client.arrived(clientWindow / 2)
+	grown := client.nextHeader(tcpFlagACK, false, nil)
+	grownSize := min(2*clientWindow, clientMaxWindow)
+	free := grownSize - min(clientWindow/2, grownSize/4)
+	if grown.window != uint16(free>>clientWindowScale) {
+		t.Fatalf("client window did not grow: %d", grown.window)
+	}
+	server := newTCPWindow(serverStackProfile, 0x87654321)
+	server.negotiate(parseSynOptions(clientSynOptions(1460)))
+	synAck := server.nextHeader(tcpFlagSYN|tcpFlagACK, true, serverSynOptions(1460, synOffer{scale: clientWindowScale, sack: true}))
+	if synAck.ttl != serverTTL || synAck.window != synWindow || synAck.ipID != 0 {
+		t.Fatalf("server SYN-ACK header %+v", synAck)
+	}
+	serverData := server.nextHeader(tcpFlagACK|tcpFlagPSH, true, nil)
+	if serverData.ttl != serverTTL || serverData.ipID == 0 || serverData.window != uint16(serverWindow>>serverWindowScale) {
+		t.Fatalf("server data header %+v", serverData)
+	}
+	unscaled := newTCPWindow(clientStackProfile, 1)
+	unscaled.negotiate(synOffer{scale: -1})
+	if field := unscaled.nextHeader(tcpFlagACK, false, nil).window; field != 0xffff {
+		t.Fatalf("unscaled window field %d", field)
+	}
+}
+
+func TestSynToken(t *testing.T) {
+	t.Parallel()
+	key := []byte("0123456789abcdef0123456789abcdef")
+	at := time.Unix(6000*synTokenMinute, 0)
+	token := NewSynToken(key, at, 0xbeef)
+	if uint16(token>>16) != 0xbeef {
+		t.Fatalf("token lost its nonce: %x", token)
+	}
+	if !VerifySynToken(key, token, at) {
+		t.Fatal("token did not verify at its own minute")
+	}
+	if !VerifySynToken(key, token, at.Add(2*synTokenMinute*time.Second)) {
+		t.Fatal("token did not survive the allowed clock skew")
+	}
+	if VerifySynToken(key, token, at.Add(3*synTokenMinute*time.Second)) {
+		t.Fatal("token verified beyond the allowed clock skew")
+	}
+	if VerifySynToken([]byte("another key, another key, another"), token, at) {
+		t.Fatal("token verified under another key")
+	}
+	if VerifySynToken(key, token^0x10000, at) {
+		t.Fatal("token verified with a different nonce")
 	}
 }
 
@@ -133,7 +220,7 @@ func TestSegmentRejectsMalformed(t *testing.T) {
 			frame := buildSegment(
 				netip.MustParseAddrPort("[2001:db8::1]:20000"),
 				netip.MustParseAddrPort("[2001:db8::2]:1080"),
-				1, 2, tcpFlagACK, nil, nil,
+				1, 2, tcpFlagACK, segmentHeader{}, nil,
 			)
 			frame[6] = 44
 			return frame
@@ -142,7 +229,7 @@ func TestSegmentRejectsMalformed(t *testing.T) {
 			frame := buildSegment(
 				netip.MustParseAddrPort("[2001:db8::1]:20000"),
 				netip.MustParseAddrPort("[2001:db8::2]:1080"),
-				1, 2, tcpFlagACK, nil, []byte("payload"),
+				1, 2, tcpFlagACK, segmentHeader{}, []byte("payload"),
 			)
 			return frame[:len(frame)-1]
 		}(),
@@ -215,7 +302,7 @@ func BenchmarkBuildSegmentHeader(b *testing.B) {
 	b.ReportAllocs()
 	b.SetBytes(int64(len(payload)))
 	for range b.N {
-		if _, ok := buildSegmentHeader(header, src, dst, 1, 2, tcpFlagACK|tcpFlagPSH, nil, payload); !ok {
+		if _, ok := buildSegmentHeader(header, src, dst, 1, 2, tcpFlagACK|tcpFlagPSH, segmentHeader{ttl: 64, window: synWindow}, payload); !ok {
 			b.Fatal("build failed")
 		}
 	}
@@ -225,7 +312,7 @@ func BenchmarkParseSegment(b *testing.B) {
 	segment := buildSegment(
 		netip.MustParseAddrPort("192.0.2.1:12345"),
 		netip.MustParseAddrPort("198.51.100.2:443"),
-		1, 2, tcpFlagACK|tcpFlagPSH, nil, make([]byte, 1400),
+		1, 2, tcpFlagACK|tcpFlagPSH, segmentHeader{ttl: 64, window: synWindow}, make([]byte, 1400),
 	)
 	b.ReportAllocs()
 	b.SetBytes(int64(len(segment)))
@@ -250,7 +337,8 @@ func TestSegmentHeaderReuseChecksum(t *testing.T) {
 		buffer := bytes.Repeat([]byte{0xaa}, maxSegmentHeaderLen)
 		for round := range 4 {
 			payload := []byte("reused header buffer payload")
-			frame, ok := buildSegmentHeader(buffer, src, dst, uint32(1000+round), 2000, tcpFlagACK|tcpFlagPSH, handshakeOptions, payload)
+			options := clientSynOptions(1460)
+			frame, ok := buildSegmentHeader(buffer, src, dst, uint32(1000+round), 2000, tcpFlagACK|tcpFlagPSH, segmentHeader{ttl: clientTTL, window: synWindow, options: options}, payload)
 			if !ok {
 				t.Fatal("build failed")
 			}
@@ -264,7 +352,7 @@ func TestSegmentHeaderReuseChecksum(t *testing.T) {
 			} else if !bytes.Equal(frame[1:4], []byte{0, 0, 0}) {
 				t.Fatalf("round %d: stale IPv6 traffic class/flow label %x", round, frame[1:4])
 			}
-			tcp := frame[ipHeaderLen : ipHeaderLen+tcpHeaderLen+len(handshakeOptions)]
+			tcp := frame[ipHeaderLen : ipHeaderLen+tcpHeaderLen+len(clientSynOptions(1460))]
 			if binary.BigEndian.Uint16(tcp[18:20]) != 0 {
 				t.Fatalf("round %d: stale TCP urgent pointer", round)
 			}
@@ -274,5 +362,31 @@ func TestSegmentHeaderReuseChecksum(t *testing.T) {
 				t.Fatalf("round %d: invalid TCP checksum", round)
 			}
 		}
+	}
+}
+
+func TestSegmentPayloadLimit(t *testing.T) {
+	t.Parallel()
+	for _, testCase := range []struct {
+		addr    netip.Addr
+		pathMTU int
+		want    int
+	}{
+		{netip.MustParseAddr("192.0.2.1"), 1500, 1460},
+		{netip.MustParseAddr("2001:db8::1"), 1500, 1440},
+		{netip.MustParseAddr("192.0.2.1"), 1420, 1380},
+		{netip.MustParseAddr("2001:db8::1"), 1420, 1360},
+		{netip.MustParseAddr("192.0.2.1"), 500, 1460},
+		{netip.MustParseAddr("2001:db8::1"), 65536, 1440},
+	} {
+		if got := segmentPayloadLimit(testCase.addr, testCase.pathMTU); got != testCase.want {
+			t.Fatalf("segmentPayloadLimit(%s, %d) = %d, want %d", testCase.addr, testCase.pathMTU, got, testCase.want)
+		}
+	}
+	if got := maxSegmentPayloadFor(netip.MustParseAddr("192.0.2.1")); got != 1460 {
+		t.Fatalf("default IPv4 segment payload %d, want 1460", got)
+	}
+	if got := maxSegmentPayloadFor(netip.MustParseAddr("2001:db8::1")); got != 1440 {
+		t.Fatalf("default IPv6 segment payload %d, want 1440", got)
 	}
 }

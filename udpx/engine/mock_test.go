@@ -12,6 +12,7 @@ import (
 type mockPacketConn struct {
 	localAddr  net.Addr
 	remoteAddr net.Addr
+	maxPayload int
 	mu         sync.Mutex
 	writeFn    func(packets []udpio.Packet) (int, error)
 	writes     [][]byte
@@ -30,6 +31,10 @@ func newMockPacketConn(localAddr, remoteAddr net.Addr) *mockPacketConn {
 		readErrors: make(chan error, 4),
 		closedCh:   make(chan struct{}),
 	}
+}
+
+func (m *mockPacketConn) MaxPayload(net.Addr) int {
+	return m.maxPayload
 }
 
 func (m *mockPacketConn) ReadPacket() (udpio.Packet, error) {

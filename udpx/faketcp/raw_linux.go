@@ -16,6 +16,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/sagernet/sing-quic/udpx/udpio"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 
@@ -174,7 +175,7 @@ type segmentSpec struct {
 	seq     uint32
 	ack     uint32
 	flags   uint8
-	options []byte
+	header  segmentHeader
 	payload []byte
 }
 
@@ -443,7 +444,7 @@ func (s *rawSocket) receiveBatch(slots []recvSlot, iovs []unix.Iovec, msgs []mms
 			header[0] = 0x60
 			binary.BigEndian.PutUint16(header[4:6], uint16(length))
 			header[6] = ipProtocolTCP
-			header[7] = defaultTTL
+			header[7] = serverTTL
 			srcBytes := srcAddr.As16()
 			copy(header[8:24], srcBytes[:])
 			dstBytes := dstAddr.As16()
@@ -513,7 +514,7 @@ func (s *rawSocket) prepareSend(scratch *sendScratch, segments []segmentSpec) (i
 			return prepared, err
 		}
 		headerBuffer := scratch.headers[index*maxSegmentHeaderLen : (index+1)*maxSegmentHeaderLen]
-		header, ok := buildSegmentHeader(headerBuffer, spec.src, spec.dst, spec.seq, spec.ack, spec.flags, spec.options, spec.payload)
+		header, ok := buildSegmentHeader(headerBuffer, spec.src, spec.dst, spec.seq, spec.ack, spec.flags, spec.header, spec.payload)
 		if !ok {
 			return prepared, E.New("faketcp: invalid segment for ", spec.dst)
 		}
@@ -661,6 +662,9 @@ func RouteFromConn(conn net.Conn) (Route, error) {
 			return
 		}
 		route.RoutingMark = uint32(mark)
+		if mtu, mtuErr := connPathMTU(int(fd), route.Server.Addr()); mtuErr == nil {
+			route.PathMTU = clampPathMTU(route.Server.Addr(), mtu)
+		}
 	})
 	if controlErr != nil {
 		return Route{}, controlErr
@@ -716,6 +720,67 @@ func zoneIndex(zone string) uint32 {
 		return 0
 	}
 	return uint32(device.Index)
+}
+
+func connPathMTU(fd int, remote netip.Addr) (int, error) {
+	if remote.Unmap().Is4() {
+		return unix.GetsockoptInt(fd, unix.IPPROTO_IP, unix.IP_MTU)
+	}
+	return unix.GetsockoptInt(fd, unix.IPPROTO_IPV6, unix.IPV6_MTU)
+}
+
+func queryPathMTU(local, remote netip.Addr, bindInterface string, routingMark uint32) int {
+	remote = remote.Unmap()
+	network := "udp4"
+	if remote.Is6() {
+		network = "udp6"
+	}
+	dialer := net.Dialer{}
+	if local.IsValid() && !local.IsUnspecified() {
+		local = local.Unmap()
+		dialer.LocalAddr = &net.UDPAddr{IP: local.AsSlice(), Zone: local.Zone()}
+	}
+	if bindInterface != "" || routingMark != 0 {
+		dialer.Control = func(_, _ string, rawConn syscall.RawConn) error {
+			var controlErr error
+			err := rawConn.Control(func(fd uintptr) {
+				if bindInterface != "" {
+					if controlErr = unix.BindToDevice(int(fd), bindInterface); controlErr != nil {
+						return
+					}
+				}
+				if routingMark != 0 {
+					controlErr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK, int(routingMark))
+				}
+			})
+			if err != nil {
+				return err
+			}
+			return controlErr
+		}
+	}
+	conn, err := dialer.Dial(network, netip.AddrPortFrom(remote, 9).String())
+	if err != nil {
+		return udpio.StandardPathMTU
+	}
+	defer conn.Close()
+	syscallConn, loaded := conn.(syscall.Conn)
+	if !loaded {
+		return udpio.StandardPathMTU
+	}
+	rawConn, err := syscallConn.SyscallConn()
+	if err != nil {
+		return udpio.StandardPathMTU
+	}
+	pathMTU := udpio.StandardPathMTU
+	var mtuErr error
+	controlErr := rawConn.Control(func(fd uintptr) {
+		pathMTU, mtuErr = connPathMTU(int(fd), remote)
+	})
+	if controlErr != nil || mtuErr != nil || pathMTU <= 0 {
+		return udpio.StandardPathMTU
+	}
+	return clampPathMTU(remote, pathMTU)
 }
 
 func discoverLocalAddress(ctx context.Context, server netip.AddrPort) (Route, error) {

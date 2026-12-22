@@ -83,6 +83,27 @@ func pickFreePortFor(t *testing.T, network, address string) uint16 {
 	return port
 }
 
+func testServerSynHeader() segmentHeader {
+	offer := parseSynOptions(clientSynOptions(1460))
+	return segmentHeader{
+		ttl:     serverTTL,
+		window:  synWindow,
+		options: serverSynOptions(1460, offer),
+	}
+}
+
+func testServerHeader(flags uint8, ipID uint16) segmentHeader {
+	window := uint16(serverWindow >> serverWindowScale)
+	if flags&tcpFlagSYN != 0 {
+		window = synWindow
+	}
+	return segmentHeader{
+		ttl:    serverTTL,
+		ipID:   ipID,
+		window: window,
+	}
+}
+
 func requireIPv6Loopback(t *testing.T) {
 	t.Helper()
 	probe, err := net.ListenPacket("udp6", "[::1]:0")
@@ -348,8 +369,9 @@ func TestClientOutOfOrderDelivery(t *testing.T) {
 	conn.state = clientStateHandshaking
 	conn.localISN = 1000
 	conn.sndNext = 1001
+	conn.window = newTCPWindow(clientStackProfile, conn.localISN)
 	conn.mu.Unlock()
-	synAck := buildSegment(serverAddr, conn.local, 5000, 1001, tcpFlagSYN|tcpFlagACK, handshakeOptions, nil)
+	synAck := buildSegment(serverAddr, conn.local, 5000, 1001, tcpFlagSYN|tcpFlagACK, testServerSynHeader(), nil)
 	conn.handlePacket(synAck)
 	conn.mu.Lock()
 	established := conn.state == clientStateEstablished
@@ -358,8 +380,8 @@ func TestClientOutOfOrderDelivery(t *testing.T) {
 		t.Fatal("client did not establish after SYN-ACK")
 	}
 
-	first := buildSegment(serverAddr, conn.local, 5001, 1001, tcpFlagACK|tcpFlagPSH, nil, []byte("first"))
-	second := buildSegment(serverAddr, conn.local, 5020, 1001, tcpFlagACK|tcpFlagPSH, nil, []byte("second"))
+	first := buildSegment(serverAddr, conn.local, 5001, 1001, tcpFlagACK|tcpFlagPSH, testServerHeader(tcpFlagACK|tcpFlagPSH, 1), []byte("first"))
+	second := buildSegment(serverAddr, conn.local, 5020, 1001, tcpFlagACK|tcpFlagPSH, testServerHeader(tcpFlagACK|tcpFlagPSH, 2), []byte("second"))
 	conn.handlePacket(second)
 	conn.handlePacket(first)
 
@@ -394,9 +416,10 @@ func TestClientResetFailsPath(t *testing.T) {
 	conn.state = clientStateHandshaking
 	conn.localISN = 2000
 	conn.sndNext = 2001
+	conn.window = newTCPWindow(clientStackProfile, conn.localISN)
 	conn.mu.Unlock()
-	conn.handlePacket(buildSegment(serverAddr, conn.local, 6000, 2001, tcpFlagSYN|tcpFlagACK, handshakeOptions, nil))
-	conn.handlePacket(buildSegment(serverAddr, conn.local, 6001, 2001, tcpFlagRST|tcpFlagACK, nil, nil))
+	conn.handlePacket(buildSegment(serverAddr, conn.local, 6000, 2001, tcpFlagSYN|tcpFlagACK, testServerSynHeader(), nil))
+	conn.handlePacket(buildSegment(serverAddr, conn.local, 6001, 2001, tcpFlagRST|tcpFlagACK, testServerHeader(tcpFlagRST|tcpFlagACK, 1), nil))
 	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(serverPort)}
 	if _, err = client.WriteTo([]byte("after reset"), remote); !errors.Is(err, net.ErrClosed) && !strings.Contains(err.Error(), "reset") {
 		t.Fatalf("expected closed error after RST, got %v", err)
@@ -929,9 +952,10 @@ func TestClientSequenceDoesNotAdvanceOnSendFailure(t *testing.T) {
 	conn.state = clientStateHandshaking
 	conn.localISN = 1000
 	conn.sndNext = 1001
+	conn.window = newTCPWindow(clientStackProfile, conn.localISN)
 	conn.mu.Unlock()
 	serverEndpoint := netip.AddrPortFrom(serverAddr.Addr(), serverAddr.Port())
-	synAck := buildSegment(serverEndpoint, conn.local, 5000, 1001, tcpFlagSYN|tcpFlagACK, handshakeOptions, nil)
+	synAck := buildSegment(serverEndpoint, conn.local, 5000, 1001, tcpFlagSYN|tcpFlagACK, testServerSynHeader(), nil)
 	conn.handlePacket(synAck)
 	conn.mu.Lock()
 	established := conn.state == clientStateEstablished
@@ -949,5 +973,267 @@ func TestClientSequenceDoesNotAdvanceOnSendFailure(t *testing.T) {
 	conn.mu.Unlock()
 	if after != before {
 		t.Fatalf("failed send advanced the sequence by %d bytes", after-before)
+	}
+}
+
+func testClientSynHeader() segmentHeader {
+	return segmentHeader{
+		ttl:     clientTTL,
+		window:  synWindow,
+		options: clientSynOptions(1460),
+	}
+}
+
+func testClientHeader(ipID uint16) segmentHeader {
+	return segmentHeader{
+		ttl:    clientTTL,
+		ipID:   ipID,
+		window: uint16(clientWindow >> clientWindowScale),
+	}
+}
+
+//nolint:paralleltest // raw socket tests share process-wide port state
+func TestClientResetFollowsRFC5961(t *testing.T) {
+	requireRoot(t)
+	serverAddr := netip.MustParseAddrPort("127.0.0.1:" + strconv.Itoa(int(pickFreePort(t))))
+	client, err := Dial(context.Background(), ClientOptions{
+		Server:        serverAddr,
+		Local:         netip.MustParseAddr("127.0.0.1"),
+		SourcePortMin: 20340,
+		SourcePortMax: 20359,
+	})
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer client.Close()
+	conn := client.(*clientConn)
+	conn.ignoreReset.Store(true)
+	conn.mu.Lock()
+	conn.state = clientStateHandshaking
+	conn.localISN = 3000
+	conn.sndNext = 3001
+	conn.window = newTCPWindow(clientStackProfile, conn.localISN)
+	conn.mu.Unlock()
+	conn.handlePacket(buildSegment(serverAddr, conn.local, 7000, 3001, tcpFlagSYN|tcpFlagACK, testServerSynHeader(), nil))
+	conn.mu.Lock()
+	if conn.state != clientStateEstablished {
+		conn.mu.Unlock()
+		t.Fatal("fake TCP handshake did not complete")
+	}
+	next := conn.sequence.next
+	conn.mu.Unlock()
+	conn.socket.close()
+	conn.ignoreReset.Store(false)
+	outOfWindow := buildSegment(serverAddr, conn.local, next+2<<20, 3001, tcpFlagRST, testServerHeader(tcpFlagRST, 10), nil)
+	conn.handlePacket(outOfWindow)
+	conn.mu.Lock()
+	if conn.state != clientStateEstablished {
+		conn.mu.Unlock()
+		t.Fatal("an out-of-window RST closed the connection")
+	}
+	conn.mu.Unlock()
+	inWindow := buildSegment(serverAddr, conn.local, next+100, 3001, tcpFlagRST, testServerHeader(tcpFlagRST, 11), nil)
+	conn.handlePacket(inWindow)
+	conn.mu.Lock()
+	if conn.state != clientStateEstablished {
+		conn.mu.Unlock()
+		t.Fatal("an in-window RST closed the connection")
+	}
+	conn.mu.Unlock()
+	exact := buildSegment(serverAddr, conn.local, next, 3001, tcpFlagRST, testServerHeader(tcpFlagRST, 12), nil)
+	conn.handlePacket(exact)
+	conn.mu.Lock()
+	state := conn.state
+	conn.mu.Unlock()
+	if state != clientStateFailed {
+		t.Fatalf("a RST at the expected sequence left state %d", state)
+	}
+}
+
+func establishListenerStream(t *testing.T, listener *Listener, src netip.AddrPort, isn uint32) *serverStream {
+	t.Helper()
+	dst := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), listener.port)
+	listener.handleRawPacket(buildSegment(src, dst, isn, 0, tcpFlagSYN, testClientSynHeader(), nil), nil, 0, time.Now())
+	key := streamKey{addr: src.Addr(), port: src.Port()}
+	stream := listener.halfOpen[key]
+	if stream == nil {
+		t.Fatalf("listener did not create a half-open stream")
+	}
+	ack := buildSegment(src, dst, isn+1, stream.localISN+1, tcpFlagACK, testClientHeader(1), nil)
+	listener.handleRawPacket(ack, nil, 0, time.Now())
+	stream = listener.streams[key]
+	if stream == nil || !stream.established {
+		t.Fatalf("listener did not establish the stream")
+	}
+	return stream
+}
+
+//nolint:paralleltest // raw socket tests share process-wide port state
+func TestListenerResetFollowsRFC5961(t *testing.T) {
+	requireRoot(t)
+	serverPort := pickFreePort(t)
+	listenerConn, err := Listen(ListenOptions{
+		ListenAddr: netip.MustParseAddr("127.0.0.1"),
+		Port:       serverPort,
+	})
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer listenerConn.Close()
+	listener := listenerConn.(*Listener)
+	listener.ignoreReset.Store(true)
+	src := netip.MustParseAddrPort("127.0.0.1:20400")
+	stream := establishListenerStream(t, listener, src, 5000)
+	listener.ignoreReset.Store(false)
+	listener.socket4.close()
+	dst := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), serverPort)
+	next := stream.sequence.next
+	if got, want := stream.window.receiveWindow(), uint32(serverWindow); got != want {
+		t.Fatalf("established server window %d, want %d", got, want)
+	}
+	listener.handleRawPacket(buildSegment(src, dst, next+2<<20, 5001, tcpFlagRST, testClientHeader(2), nil), nil, 0, time.Now())
+	if _, loaded := listener.streams[stream.key]; !loaded {
+		t.Fatal("an out-of-window RST removed the stream")
+	}
+	listener.handleRawPacket(buildSegment(src, dst, next+100, 5001, tcpFlagRST, testClientHeader(3), nil), nil, 0, time.Now())
+	if _, loaded := listener.streams[stream.key]; !loaded {
+		t.Fatal("an in-window RST removed the stream")
+	}
+	listener.handleRawPacket(buildSegment(src, dst, next, 5001, tcpFlagRST, testClientHeader(4), nil), nil, 0, time.Now())
+	if _, loaded := listener.streams[stream.key]; loaded {
+		t.Fatal("a RST at the expected sequence kept the stream")
+	}
+}
+
+//nolint:paralleltest // raw socket tests share process-wide port state
+func TestListenerKeepsEstablishedStreamOnNewSyn(t *testing.T) {
+	requireRoot(t)
+	serverPort := pickFreePort(t)
+	listenerConn, err := Listen(ListenOptions{
+		ListenAddr: netip.MustParseAddr("127.0.0.1"),
+		Port:       serverPort,
+	})
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer listenerConn.Close()
+	listener := listenerConn.(*Listener)
+	listener.ignoreReset.Store(true)
+	src := netip.MustParseAddrPort("127.0.0.1:20401")
+	stream := establishListenerStream(t, listener, src, 6000)
+	dst := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), serverPort)
+	listener.handleRawPacket(buildSegment(src, dst, 9000, 0, tcpFlagSYN, testClientSynHeader(), nil), nil, 0, time.Now())
+	if _, loaded := listener.halfOpen[stream.key]; loaded {
+		t.Fatal("the new SYN created a half-open stream beside the established one")
+	}
+	if current, loaded := listener.streams[stream.key]; !loaded || current != stream || stream.closed {
+		t.Fatal("a SYN with another ISN evicted the established stream")
+	}
+	data := buildSegment(src, dst, stream.sequence.next, 0, tcpFlagACK|tcpFlagPSH, testClientHeader(2), []byte("still alive"))
+	listener.handleRawPacket(data, nil, 0, time.Now())
+	packet, err := listener.ReadPacket()
+	if err != nil {
+		t.Fatalf("read after the stray SYN: %v", err)
+	}
+	if string(packet.Data) != "still alive" {
+		t.Fatalf("payload after the stray SYN is %q", packet.Data)
+	}
+}
+
+//nolint:paralleltest // raw socket tests share process-wide port state
+func TestListenerAdmission(t *testing.T) {
+	requireRoot(t)
+	serverPort := pickFreePort(t)
+	key := []byte("admission test key 0123456789abc")
+	listenerConn, err := Listen(ListenOptions{
+		ListenAddr: netip.MustParseAddr("127.0.0.1"),
+		Port:       serverPort,
+		Admit: func(isn uint32, from netip.AddrPort) bool {
+			return VerifySynToken(key, isn, time.Now())
+		},
+	})
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer listenerConn.Close()
+	listenerConn.(*Listener).ignoreReset.Store(true)
+	serverAddr := netip.MustParseAddrPort("127.0.0.1:" + strconv.Itoa(int(serverPort)))
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(serverPort)}
+
+	unauthenticated, err := Dial(context.Background(), ClientOptions{
+		Server:           serverAddr,
+		Local:            netip.MustParseAddr("127.0.0.1"),
+		SourcePortMin:    20420,
+		SourcePortMax:    20439,
+		HandshakeTimeout: 300 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("dial unauthenticated: %v", err)
+	}
+	defer unauthenticated.Close()
+	unauthenticated.(*clientConn).ignoreReset.Store(true)
+	if _, err = unauthenticated.WriteTo([]byte("probe"), remote); err == nil || !strings.Contains(err.Error(), "handshake timeout") {
+		t.Fatalf("an unauthenticated SYN was answered: %v", err)
+	}
+
+	authenticated, err := Dial(context.Background(), ClientOptions{
+		Server:           serverAddr,
+		Local:            netip.MustParseAddr("127.0.0.1"),
+		SourcePortMin:    20440,
+		SourcePortMax:    20459,
+		SynKey:           key,
+		HandshakeTimeout: 2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("dial authenticated: %v", err)
+	}
+	defer authenticated.Close()
+	authenticated.(*clientConn).ignoreReset.Store(true)
+	if _, err = authenticated.WriteTo([]byte("hello admission"), remote); err != nil {
+		t.Fatalf("authenticated write: %v", err)
+	}
+	buffer := make([]byte, 64)
+	_ = listenerConn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	n, _, err := listenerConn.ReadFrom(buffer)
+	if err != nil || string(buffer[:n]) != "hello admission" {
+		t.Fatalf("authenticated payload %q %v", buffer[:n], err)
+	}
+}
+
+//nolint:paralleltest // raw socket tests share process-wide port state
+func TestPathMTUOptions(t *testing.T) {
+	requireRoot(t)
+	serverPort := pickFreePort(t)
+	listenerConn, err := Listen(ListenOptions{
+		ListenAddr: netip.MustParseAddr("127.0.0.1"),
+		Port:       serverPort,
+		PathMTU:    1420,
+	})
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer listenerConn.Close()
+	listener := listenerConn.(*Listener)
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 20450}
+	if limit := listener.MaxPayload(remote); limit != 1380 {
+		t.Fatalf("listener payload limit %d, want 1380", limit)
+	}
+	serverAddr := netip.MustParseAddrPort("127.0.0.1:" + strconv.Itoa(int(serverPort)))
+	client, err := Dial(context.Background(), ClientOptions{
+		Server:        serverAddr,
+		Local:         netip.MustParseAddr("127.0.0.1"),
+		SourcePortMin: 20460,
+		SourcePortMax: 20479,
+		PathMTU:       1420,
+	})
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer client.Close()
+	if limit := client.(*clientConn).MaxPayload(nil); limit != 1380 {
+		t.Fatalf("client payload limit %d, want 1380", limit)
+	}
+	if _, err = client.WriteTo(make([]byte, 1381), remote); !errors.Is(err, syscall.EMSGSIZE) {
+		t.Fatalf("expected EMSGSIZE, got %v", err)
 	}
 }

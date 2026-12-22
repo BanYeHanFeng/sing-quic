@@ -1,6 +1,7 @@
 package handshake
 
 import (
+	"crypto/hkdf"
 	"crypto/hmac"
 	"crypto/sha256"
 	"sync/atomic"
@@ -14,6 +15,7 @@ const (
 	argonMemory    uint32 = 16 * 1024
 	argonThreads   uint8  = 2
 	keyIDLabel            = "udpx key id"
+	synKeyLabel           = "udpx fake TCP SYN"
 )
 
 type Credential struct {
@@ -34,6 +36,16 @@ func NewCredential(password string) Credential {
 
 func (c Credential) KeyID() [KeyIDLen]byte {
 	return c.keyID
+}
+
+func (c Credential) SynKey() [32]byte {
+	key, err := hkdf.Expand(sha256.New, c.prk[:], synKeyLabel, 32)
+	if err != nil {
+		panic(err)
+	}
+	var result [32]byte
+	copy(result[:], key)
+	return result
 }
 
 func (c Credential) Sign(transcript []byte) []byte {

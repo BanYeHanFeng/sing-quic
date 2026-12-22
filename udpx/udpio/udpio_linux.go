@@ -200,6 +200,10 @@ func receivedPacket(data []byte, oob []byte, from net.Addr) Packet {
 	return packet
 }
 
+func (c *batchedConn) MaxPayload(remote net.Addr) int {
+	return maxPayloadOf(c.PacketConn, remote)
+}
+
 func (c *batchedConn) WritePackets(packets []Packet) (int, error) {
 	if len(packets) == 0 {
 		return 0, nil

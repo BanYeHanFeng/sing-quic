@@ -38,6 +38,7 @@ type Client struct {
 	dialer     N.Dialer
 	serverAddr M.Socksaddr
 	credential handshake.Credential
+	synKey     [32]byte
 	config     engine.Config
 	deps       engine.Dependencies
 	logger     logger.Logger
@@ -65,11 +66,13 @@ func NewClient(options ClientOptions) (*Client, error) {
 	if options.Password == "" {
 		return nil, E.New("missing password")
 	}
+	credential := handshake.NewCredential(options.Password)
 	return &Client{
 		ctx:        options.Context,
 		dialer:     options.Dialer,
 		serverAddr: options.ServerAddress,
-		credential: handshake.NewCredential(options.Password),
+		credential: credential,
+		synKey:     credential.SynKey(),
 		config:     options.engineConfig(),
 		deps:       options.engineDependencies(),
 		logger:     options.Logger,
@@ -134,6 +137,8 @@ func (c *Client) dialTransport() (net.PacketConn, net.Addr, error) {
 		RoutingMark:   route.RoutingMark,
 		SourcePortMin: c.fakeTCP.SourcePortMin,
 		SourcePortMax: c.fakeTCP.SourcePortMax,
+		PathMTU:       route.PathMTU,
+		SynKey:        c.synKey[:],
 		Logger:        c.logger,
 	})
 	if err != nil {

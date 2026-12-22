@@ -26,11 +26,15 @@ type serverStream struct {
 	remote       netip.AddrPort
 	remoteAddr   *net.UDPAddr
 	localIP      netip.Addr
+	maxPayload   int
+	mss          uint16
+	offer        synOffer
 	sendMu       sync.Mutex
 	sendSegments []segmentSpec
 	localISN     uint32
 	sndNext      uint32
 	sequence     sequenceState
+	window       tcpWindow
 	peerISN      uint32
 	established  bool
 	closed       bool
@@ -44,20 +48,27 @@ type synBucket struct {
 }
 
 type Listener struct {
-	socket4     *rawSocket
-	socket6     *rawSocket
-	port        uint16
-	localAddr   *net.UDPAddr
-	logger      logger.Logger
-	queue       *packetQueue
-	mu          sync.Mutex
-	closed      bool
-	ignoreReset atomic.Bool
-	streams     map[streamKey]*serverStream
-	halfOpen    map[streamKey]*serverStream
-	synRates    map[netip.Addr]*synBucket
-	closeOnce   sync.Once
-	closeCh     chan struct{}
+	socket4       *rawSocket
+	socket6       *rawSocket
+	port          uint16
+	localAddr     *net.UDPAddr
+	logger        logger.Logger
+	queue         *packetQueue
+	mu            sync.Mutex
+	closed        bool
+	ignoreReset   atomic.Bool
+	admit         func(isn uint32, from netip.AddrPort) bool
+	pathMTU       int
+	listenAddr    netip.Addr
+	bindInterface string
+	routingMark   uint32
+	mtuMu         sync.Mutex
+	mtuCache      map[netip.Addr]int
+	streams       map[streamKey]*serverStream
+	halfOpen      map[streamKey]*serverStream
+	synRates      map[netip.Addr]*synBucket
+	closeOnce     sync.Once
+	closeCh       chan struct{}
 }
 
 func Listen(options ListenOptions) (net.PacketConn, error) {
@@ -78,14 +89,24 @@ func Listen(options ListenOptions) (net.PacketConn, error) {
 		families = []bool{false, true}
 		dualStack = true
 	}
+	specificListenAddr := netip.Addr{}
+	if specific {
+		specificListenAddr = listenAddr
+	}
 	listener := &Listener{
-		port:     options.Port,
-		logger:   log,
-		queue:    newPacketQueue(listenerQueueLimit),
-		streams:  make(map[streamKey]*serverStream),
-		halfOpen: make(map[streamKey]*serverStream),
-		synRates: make(map[netip.Addr]*synBucket),
-		closeCh:  make(chan struct{}),
+		port:          options.Port,
+		logger:        log,
+		queue:         newPacketQueue(listenerQueueLimit),
+		admit:         options.Admit,
+		pathMTU:       options.PathMTU,
+		listenAddr:    specificListenAddr,
+		bindInterface: options.BindInterface,
+		routingMark:   options.RoutingMark,
+		mtuCache:      make(map[netip.Addr]int),
+		streams:       make(map[streamKey]*serverStream),
+		halfOpen:      make(map[streamKey]*serverStream),
+		synRates:      make(map[netip.Addr]*synBucket),
+		closeCh:       make(chan struct{}),
 	}
 	var firstErr error
 	for _, ipv6 := range families {
@@ -138,6 +159,35 @@ func (l *Listener) buildLocalAddr(listenAddr netip.Addr) *net.UDPAddr {
 		return &net.UDPAddr{IP: net.IPv4zero.To4(), Port: int(l.port)}
 	}
 	return &net.UDPAddr{IP: net.IPv6zero, Port: int(l.port)}
+}
+
+func (l *Listener) pathMTUFor(addr netip.Addr) int {
+	if l.pathMTU > 0 {
+		return clampPathMTU(addr, l.pathMTU)
+	}
+	key := addr.Unmap().WithZone("")
+	l.mtuMu.Lock()
+	if pathMTU, loaded := l.mtuCache[key]; loaded {
+		l.mtuMu.Unlock()
+		return pathMTU
+	}
+	l.mtuMu.Unlock()
+	pathMTU := clampPathMTU(addr, queryPathMTU(l.listenAddr, addr, l.bindInterface, l.routingMark))
+	l.mtuMu.Lock()
+	if len(l.mtuCache) >= 1024 {
+		clear(l.mtuCache)
+	}
+	l.mtuCache[key] = pathMTU
+	l.mtuMu.Unlock()
+	return pathMTU
+}
+
+func (l *Listener) MaxPayload(remote net.Addr) int {
+	addrPort, loaded := AddrPortFromUDPAddr(remote)
+	if !loaded {
+		return maxSegmentPayloadFor(netip.IPv4Unspecified())
+	}
+	return segmentPayloadLimit(addrPort.Addr(), l.pathMTUFor(addrPort.Addr()))
 }
 
 func (l *Listener) sweepLoop() {
@@ -234,12 +284,9 @@ func (l *Listener) handleSegmentLocked(seg segment, owner *rawBuffer, now time.T
 		}
 	}
 	if seg.flags&tcpFlagRST != 0 {
-		if l.ignoreReset.Load() {
-			return false
+		if !l.ignoreReset.Load() {
+			l.handleResetLocked(key, stream, seg)
 		}
-		stream.closed = true
-		delete(l.streams, key)
-		delete(l.halfOpen, key)
 		return false
 	}
 	stream.lastSeen = now
@@ -254,6 +301,7 @@ func (l *Listener) handleSegmentLocked(seg segment, owner *rawBuffer, now time.T
 	retained := false
 	if len(seg.payload) > 0 {
 		stream.sequence.advance(seg.seq, len(seg.payload))
+		stream.window.arrived(len(seg.payload))
 		payload := seg.payload
 		if owner == nil {
 			payload = append([]byte(nil), seg.payload...)
@@ -271,20 +319,46 @@ func (l *Listener) handleSegmentLocked(seg segment, owner *rawBuffer, now time.T
 	return retained
 }
 
+func (l *Listener) handleResetLocked(key streamKey, stream *serverStream, seg segment) {
+	if !stream.established {
+		if seg.seq != stream.sequence.next {
+			return
+		}
+		stream.closed = true
+		delete(l.streams, key)
+		delete(l.halfOpen, key)
+		return
+	}
+	switch stream.window.checkReset(seg.seq, stream.sequence.next) {
+	case resetExact:
+		stream.closed = true
+		delete(l.streams, key)
+		delete(l.halfOpen, key)
+	case resetChallenge:
+		l.sendChallengeAckLocked(stream)
+	}
+}
+
 func (l *Listener) handleSynLocked(key streamKey, seg segment, now time.Time) {
 	stream, loaded := l.streams[key]
 	if !loaded {
 		stream, loaded = l.halfOpen[key]
 	}
 	if loaded {
+		if stream.established {
+			if stream.window.inReceiveWindow(seg.seq, stream.sequence.next) {
+				l.sendChallengeAckLocked(stream)
+			}
+			return
+		}
 		if seg.seq+1 == stream.peerISN {
 			stream.lastSeen = now
 			l.sendSynAckLocked(stream)
-			return
 		}
-		stream.closed = true
-		delete(l.streams, key)
-		delete(l.halfOpen, key)
+		return
+	}
+	if l.admit != nil && !l.admit(seg.seq, seg.src) {
+		return
 	}
 	if !l.allowSynLocked(seg.src.Addr().Unmap().WithZone(""), now) {
 		return
@@ -293,13 +367,22 @@ func (l *Listener) handleSynLocked(key streamKey, seg segment, now time.Time) {
 		return
 	}
 	remote := netip.AddrPortFrom(seg.src.Addr().Unmap(), seg.src.Port())
+	offer := parseSynOptions(seg.options)
+	localISN := randomUint32()
+	window := newTCPWindow(serverStackProfile, localISN)
+	window.negotiate(offer)
+	maxPayload := segmentPayloadLimit(remote.Addr(), l.pathMTUFor(remote.Addr()))
 	stream = &serverStream{
 		key:        key,
 		remote:     remote,
 		remoteAddr: HostUDPAddr(remote),
 		localIP:    seg.dst.Addr().Unmap().WithZone(""),
-		localISN:   randomUint32(),
+		maxPayload: maxPayload,
+		mss:        uint16(maxPayload),
+		offer:      offer,
+		localISN:   localISN,
 		peerISN:    seg.seq + 1,
+		window:     window,
 		createdAt:  now,
 		lastSeen:   now,
 	}
@@ -328,7 +411,7 @@ func (l *Listener) sendSegmentLocked(stream *serverStream, seq, ack uint32, flag
 		seq:     seq,
 		ack:     ack,
 		flags:   flags,
-		options: options,
+		header:  stream.window.nextHeader(flags, true, options),
 		payload: payload,
 	}
 	sent, err := socket.sendFrames(segments[:])
@@ -346,11 +429,17 @@ func (l *Listener) sendFinLocked(stream *serverStream) {
 }
 
 func (l *Listener) sendSynAckLocked(stream *serverStream) {
-	err := l.sendSegmentLocked(stream, stream.localISN, stream.peerISN, tcpFlagSYN|tcpFlagACK, handshakeOptions, nil)
+	err := l.sendSegmentLocked(stream, stream.localISN, stream.peerISN, tcpFlagSYN|tcpFlagACK, serverSynOptions(stream.mss, stream.offer), nil)
 	if err != nil {
 		l.logger.Debug("faketcp: send SYN-ACK to ", stream.remote, ": ", err)
 		stream.closed = true
 		delete(l.halfOpen, stream.key)
+	}
+}
+
+func (l *Listener) sendChallengeAckLocked(stream *serverStream) {
+	if err := l.sendSegmentLocked(stream, stream.sndNext, stream.sequence.next, tcpFlagACK, nil, nil); err != nil {
+		l.logger.Debug("faketcp: send challenge ACK to ", stream.remote, ": ", err)
 	}
 }
 
@@ -396,7 +485,19 @@ func (l *Listener) WritePackets(packets []udpio.Packet) (int, error) {
 }
 
 func (l *Listener) writeBatch(remote netip.AddrPort, packets []udpio.Packet) (int, error) {
-	maxPayload := maxSegmentPayloadFor(remote.Addr())
+	key := streamKey{addr: remote.Addr().Unmap().WithZone(""), port: remote.Port()}
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return 0, net.ErrClosed
+	}
+	stream, loaded := l.streams[key]
+	if !loaded {
+		l.mu.Unlock()
+		return 0, E.Cause(udpio.ErrStreamClosed, "faketcp: no stream for ", remote)
+	}
+	maxPayload := stream.maxPayload
+	l.mu.Unlock()
 	valid := 0
 	var sizeErr error
 	for valid < len(packets) {
@@ -413,18 +514,6 @@ func (l *Listener) writeBatch(remote netip.AddrPort, packets []udpio.Packet) (in
 	if socket == nil {
 		return 0, E.New("faketcp: no raw socket for ", remote.Addr())
 	}
-	key := streamKey{addr: remote.Addr().Unmap().WithZone(""), port: remote.Port()}
-	l.mu.Lock()
-	if l.closed {
-		l.mu.Unlock()
-		return 0, net.ErrClosed
-	}
-	stream, loaded := l.streams[key]
-	if !loaded {
-		l.mu.Unlock()
-		return 0, E.Cause(udpio.ErrStreamClosed, "faketcp: no stream for ", remote)
-	}
-	l.mu.Unlock()
 	stream.sendMu.Lock()
 	defer stream.sendMu.Unlock()
 	l.mu.Lock()
@@ -439,6 +528,7 @@ func (l *Listener) writeBatch(remote netip.AddrPort, packets []udpio.Packet) (in
 	segments := stream.sendSegments[:0]
 	src := netip.AddrPortFrom(stream.localIP, l.port)
 	nextSeq := stream.sndNext
+	ack := stream.sequence.next
 	for index := range valid {
 		data := packets[index].Data
 		flags := tcpFlagACK
@@ -449,8 +539,9 @@ func (l *Listener) writeBatch(remote netip.AddrPort, packets []udpio.Packet) (in
 			src:     src,
 			dst:     remote,
 			seq:     nextSeq,
-			ack:     stream.sequence.next,
+			ack:     ack,
 			flags:   flags,
+			header:  stream.window.nextHeader(flags, true, nil),
 			payload: data,
 		})
 		nextSeq += uint32(len(data))
@@ -541,4 +632,7 @@ func (l *Listener) SyscallConn() (syscall.RawConn, error) {
 	return nil, net.ErrClosed
 }
 
-var _ udpio.Conn = (*Listener)(nil)
+var (
+	_ udpio.Conn           = (*Listener)(nil)
+	_ udpio.PayloadLimiter = (*Listener)(nil)
+)

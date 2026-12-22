@@ -28,8 +28,6 @@ var ErrUnsupported = E.New("faketcp: only supported on Linux")
 const (
 	defaultHandshakeTimeout     = 10 * time.Second
 	handshakeRetransmitInterval = 250 * time.Millisecond
-	maxSegmentPayloadIPv4       = 1452
-	maxSegmentPayloadIPv6       = 1432
 	clientQueueLimit            = 1024
 	listenerQueueLimit          = 2048
 	streamIdleTimeout           = 10 * time.Minute
@@ -46,6 +44,7 @@ type Route struct {
 	Server        netip.AddrPort
 	BindInterface string
 	RoutingMark   uint32
+	PathMTU       int
 }
 
 type ClientOptions struct {
@@ -55,6 +54,8 @@ type ClientOptions struct {
 	RoutingMark      uint32
 	SourcePortMin    uint16
 	SourcePortMax    uint16
+	PathMTU          int
+	SynKey           []byte
 	HandshakeTimeout time.Duration
 	Logger           logger.Logger
 }
@@ -64,6 +65,8 @@ type ListenOptions struct {
 	Port          uint16
 	BindInterface string
 	RoutingMark   uint32
+	PathMTU       int
+	Admit         func(isn uint32, from netip.AddrPort) bool
 	Logger        logger.Logger
 }
 
@@ -80,11 +83,32 @@ func resolveHandshakeTimeout(configured time.Duration) time.Duration {
 	return configured
 }
 
-func maxSegmentPayloadFor(addr netip.Addr) int {
-	if addr.Unmap().Is4() {
-		return maxSegmentPayloadIPv4
+func clampPathMTU(addr netip.Addr, pathMTU int) int {
+	minMTU := 576
+	if !addr.Unmap().Is4() {
+		minMTU = 1280
 	}
-	return maxSegmentPayloadIPv6
+	if pathMTU < minMTU || pathMTU > udpio.StandardPathMTU {
+		return udpio.StandardPathMTU
+	}
+	return pathMTU
+}
+
+func segmentPayloadLimit(addr netip.Addr, pathMTU int) int {
+	pathMTU = clampPathMTU(addr, pathMTU)
+	headerLen := ipv4HeaderLen
+	if !addr.Unmap().Is4() {
+		headerLen = ipv6HeaderLen
+	}
+	limit := pathMTU - headerLen - tcpHeaderLen
+	if limit < 0 {
+		return 0
+	}
+	return limit
+}
+
+func maxSegmentPayloadFor(addr netip.Addr) int {
+	return segmentPayloadLimit(addr, udpio.StandardPathMTU)
 }
 
 type receivedPacket struct {

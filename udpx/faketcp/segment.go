@@ -23,18 +23,15 @@ const (
 	ipv6HeaderLen                = 40
 	tcpHeaderLen                 = 20
 	ipProtocolTCP                = 6
-	defaultTTL                   = 64
-	defaultWindow                = 0xffff
 	ipv4DFFlag                   = 0x4000
 	ipv6TrafficClass             = 0
-	windowScaleShift             = 14
 )
 
-var handshakeOptions = []byte{
-	tcpOptionMSS, 4, 0x05, 0xb4,
-	tcpOptionNOP, tcpOptionWindowScale, 3, windowScaleShift,
-	tcpOptionNOP, tcpOptionSACKPermitted, 2,
-	tcpOptionNOP,
+type segmentHeader struct {
+	ttl     uint8
+	ipID    uint16
+	window  uint16
+	options []byte
 }
 
 type segment struct {
@@ -44,6 +41,9 @@ type segment struct {
 	ack     uint32
 	flags   uint8
 	window  uint16
+	ttl     uint8
+	ipID    uint16
+	options []byte
 	payload []byte
 }
 
@@ -95,7 +95,7 @@ func buildSegment(
 	seq uint32,
 	ack uint32,
 	flags uint8,
-	options []byte,
+	header segmentHeader,
 	payload []byte,
 ) []byte {
 	srcAddr := src.Addr().Unmap()
@@ -107,13 +107,13 @@ func buildSegment(
 	if !srcAddr.Is4() {
 		ipHeaderLen = ipv6HeaderLen
 	}
-	tcpLen := tcpHeaderLen + len(options) + len(payload)
+	tcpLen := tcpHeaderLen + len(header.options) + len(payload)
 	frame := make([]byte, ipHeaderLen+tcpLen)
-	header, ok := buildSegmentHeader(frame, src, dst, seq, ack, flags, options, payload)
+	built, ok := buildSegmentHeader(frame, src, dst, seq, ack, flags, header, payload)
 	if !ok {
 		return nil
 	}
-	copy(frame[len(header):], payload)
+	copy(frame[len(built):], payload)
 	return frame
 }
 
@@ -124,7 +124,7 @@ func buildSegmentHeader(
 	seq uint32,
 	ack uint32,
 	flags uint8,
-	options []byte,
+	spec segmentHeader,
 	payload []byte,
 ) ([]byte, bool) {
 	srcAddr := src.Addr().Unmap()
@@ -136,7 +136,7 @@ func buildSegmentHeader(
 	if !srcAddr.Is4() {
 		ipHeaderLen = ipv6HeaderLen
 	}
-	tcpHeaderWithOptions := tcpHeaderLen + len(options)
+	tcpHeaderWithOptions := tcpHeaderLen + len(spec.options)
 	headerLen := ipHeaderLen + tcpHeaderWithOptions
 	if len(header) < headerLen {
 		return nil, false
@@ -148,9 +148,9 @@ func buildSegmentHeader(
 		ip[0] = 0x45
 		ip[1] = 0
 		binary.BigEndian.PutUint16(ip[2:4], uint16(headerLen+len(payload)))
-		binary.BigEndian.PutUint16(ip[4:6], 0)
+		binary.BigEndian.PutUint16(ip[4:6], spec.ipID)
 		binary.BigEndian.PutUint16(ip[6:8], ipv4DFFlag)
-		ip[8] = defaultTTL
+		ip[8] = spec.ttl
 		ip[9] = ipProtocolTCP
 		binary.BigEndian.PutUint16(ip[10:12], 0)
 		copy(ip[12:16], srcAddr.AsSlice())
@@ -161,7 +161,7 @@ func buildSegmentHeader(
 		clear(ip[1:4])
 		binary.BigEndian.PutUint16(ip[4:6], uint16(tcpLen))
 		ip[6] = ipProtocolTCP
-		ip[7] = defaultTTL
+		ip[7] = spec.ttl
 		copy(ip[8:24], srcAddr.AsSlice())
 		copy(ip[24:40], dstAddr.AsSlice())
 	}
@@ -173,10 +173,10 @@ func buildSegmentHeader(
 	binary.BigEndian.PutUint32(tcp[8:12], ack)
 	tcp[12] = uint8(tcpHeaderWithOptions/4) << 4
 	tcp[13] = flags
-	binary.BigEndian.PutUint16(tcp[14:16], defaultWindow)
+	binary.BigEndian.PutUint16(tcp[14:16], spec.window)
 	binary.BigEndian.PutUint16(tcp[16:18], 0)
 	binary.BigEndian.PutUint16(tcp[18:20], 0)
-	copy(tcp[tcpHeaderLen:], options)
+	copy(tcp[tcpHeaderLen:], spec.options)
 	sum := pseudoHeaderSum(srcAddr, dstAddr, tcpLen)
 	sum = checksumAdd(sum, tcp)
 	sum = checksumAdd(sum, payload)
@@ -215,7 +215,7 @@ func parseSegmentIPv4(packet []byte) (segment, bool) {
 	}
 	srcAddr := netip.AddrFrom4([4]byte(packet[12:16]))
 	dstAddr := netip.AddrFrom4([4]byte(packet[16:20]))
-	return parseTCP(packet[ipHeaderLen:totalLen], srcAddr, dstAddr)
+	return parseTCP(packet[ipHeaderLen:totalLen], srcAddr, dstAddr, packet[8], binary.BigEndian.Uint16(packet[4:6]))
 }
 
 func parseSegmentIPv6(packet []byte) (segment, bool) {
@@ -232,10 +232,10 @@ func parseSegmentIPv6(packet []byte) (segment, bool) {
 	}
 	srcAddr := netip.AddrFrom16([16]byte(packet[8:24]))
 	dstAddr := netip.AddrFrom16([16]byte(packet[24:40]))
-	return parseTCP(packet[ipv6HeaderLen:totalLen], srcAddr, dstAddr)
+	return parseTCP(packet[ipv6HeaderLen:totalLen], srcAddr, dstAddr, packet[7], 0)
 }
 
-func parseTCP(tcp []byte, srcAddr, dstAddr netip.Addr) (segment, bool) {
+func parseTCP(tcp []byte, srcAddr, dstAddr netip.Addr, ttl uint8, ipID uint16) (segment, bool) {
 	srcPort := binary.BigEndian.Uint16(tcp[0:2])
 	dstPort := binary.BigEndian.Uint16(tcp[2:4])
 	dataOffset := int(tcp[12]>>4) * 4
@@ -249,6 +249,9 @@ func parseTCP(tcp []byte, srcAddr, dstAddr netip.Addr) (segment, bool) {
 		ack:     binary.BigEndian.Uint32(tcp[8:12]),
 		flags:   tcp[13],
 		window:  binary.BigEndian.Uint16(tcp[14:16]),
+		ttl:     ttl,
+		ipID:    ipID,
+		options: tcp[tcpMinimumLen:dataOffset],
 		payload: tcp[dataOffset:],
 	}, true
 }

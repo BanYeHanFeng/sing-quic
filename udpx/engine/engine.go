@@ -23,9 +23,6 @@ import (
 const (
 	defaultIdleTimeout   = 30 * time.Second
 	minMTU               = 1200
-	maxMTU               = 1452
-	defaultIPv4MTU       = 1452
-	defaultIPv6MTU       = 1232
 	inboundQueueSize     = 32
 	requestQueueSize     = 16
 	readErrorQueueSize   = 4

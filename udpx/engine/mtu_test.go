@@ -10,6 +10,12 @@ import (
 	"github.com/sagernet/sing-quic/udpx/wire"
 )
 
+const (
+	defaultIPv4MTU = 1472
+	defaultIPv6MTU = 1452
+	maxMTU         = 1472
+)
+
 func TestMTUCacheRemembersPerHost(t *testing.T) {
 	cache := NewMTUCache()
 	now := time.Unix(1700000000, 0)
@@ -77,7 +83,6 @@ func TestMTUProbeTimeoutFollowsThePath(t *testing.T) {
 }
 
 func TestMTUMemoryDecidesWhereProbingStarts(t *testing.T) {
-	peer := &net.UDPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 1234}
 	cases := []struct {
 		name       string
 		remembered int
@@ -92,7 +97,7 @@ func TestMTUMemoryDecidesWhereProbingStarts(t *testing.T) {
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
 			var state mtuState
-			state.init(minMTU, 0, peer, testCase.remembered, testCase.valid)
+			state.init(minMTU, 0, defaultIPv4MTU, testCase.remembered, testCase.valid)
 			candidate, loaded := state.next(state.size)
 			if !loaded || candidate != testCase.expected {
 				t.Fatalf("probed %d (loaded %v), expected %d", candidate, loaded, testCase.expected)
@@ -102,13 +107,12 @@ func TestMTUMemoryDecidesWhereProbingStarts(t *testing.T) {
 }
 
 func TestMTUStateIsInheritedAcrossPaths(t *testing.T) {
-	peer := &net.UDPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 1234}
 	var previous mtuState
-	previous.init(minMTU, 0, peer, 0, false)
+	previous.init(minMTU, 0, defaultIPv4MTU, 0, false)
 	previous.size = 1352
 	previous.dropFrom(1352)
 	var state mtuState
-	state.inherit(previous, 0, peer)
+	state.inherit(previous, 0, defaultIPv4MTU)
 	if state.size != 1352 {
 		t.Fatalf("the path dropped to %d after the migration", state.size)
 	}
@@ -119,21 +123,20 @@ func TestMTUStateIsInheritedAcrossPaths(t *testing.T) {
 }
 
 func TestMTUMigrationSkipsTheRefusedCandidate(t *testing.T) {
-	peer := &net.UDPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 1234}
 	var previous mtuState
-	previous.init(minMTU, 0, peer, 0, false)
+	previous.init(minMTU, 0, defaultIPv4MTU, 0, false)
 	previous.start(defaultIPv4MTU, 1, time.Now(), time.Second)
 	previous.dropCandidate()
 	previous.start(1352, 2, time.Now(), time.Second)
 	previous.confirm()
 	previous.size = 1352
 	var state mtuState
-	state.inherit(previous, 0, peer)
+	state.inherit(previous, 0, defaultIPv4MTU)
 	if state.size != 1352 {
 		t.Fatalf("the migrated path started at %d", state.size)
 	}
-	if candidate, loaded := state.next(state.size); loaded {
-		t.Fatalf("the migrated path probed %d again", candidate)
+	if candidate, loaded := state.next(state.size); !loaded || candidate != 1452 {
+		t.Fatalf("the migrated path probed %d (%v), expected 1452", candidate, loaded)
 	}
 	if !slices.Contains(state.refused, defaultIPv4MTU) {
 		t.Fatal("the refused candidate was forgotten")
@@ -262,8 +265,8 @@ func TestMTUProbeTimeoutDropsCandidateOnLivePath(t *testing.T) {
 	if c.MTU() != minMTU {
 		t.Fatalf("the timeout changed the mtu to %d", c.MTU())
 	}
-	if candidate, loaded := c.mtuState.next(c.mtuState.size); !loaded || candidate != 1352 {
-		t.Fatalf("the next probe is %d (%v)", candidate, loaded)
+	if candidate, loaded := c.mtuState.next(c.mtuState.size); !loaded || candidate != 1452 {
+		t.Fatalf("the next probe is %d (%v), expected 1452", candidate, loaded)
 	}
 }
 
@@ -288,7 +291,7 @@ func TestMTUProbeTimeoutRetriesCandidate(t *testing.T) {
 	// A migration starts with a clean probe list: the new path may carry the
 	// size the old one dropped.
 	var migrated mtuState
-	migrated.inherit(c.mtuState, 0, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	migrated.inherit(c.mtuState, 0, defaultIPv4MTU)
 	if candidate, loaded := migrated.next(migrated.size); !loaded || candidate != defaultIPv4MTU {
 		t.Fatalf("the migrated path probes %d (%v)", candidate, loaded)
 	}
@@ -297,6 +300,7 @@ func TestMTUProbeTimeoutRetriesCandidate(t *testing.T) {
 	}
 	// The timer wakes the connection up when the cool-down ends.
 	smaller := c.mtuState
+	smaller.dropValue(1452)
 	smaller.dropValue(1352)
 	smaller.dropValue(1232)
 	c.mtuState = smaller
@@ -394,5 +398,27 @@ func TestMTUUnansweredProbesAreNotRemembered(t *testing.T) {
 	cache.mu.Unlock()
 	if remembered != 0 {
 		t.Fatalf("unanswered probes were remembered in %d cache entries", remembered)
+	}
+}
+
+func TestMTULimitFollowsTransportReporter(t *testing.T) {
+	unit := newRecoveryUnit(t, Dependencies{}, Config{})
+	c := unit.conn
+	unit.socket.maxPayload = 1460
+	c.initMTU(unit.socket.remoteAddr)
+	if c.mtuState.limit != 1460 {
+		t.Fatalf("the transport limit is %d, want 1460", c.mtuState.limit)
+	}
+	if c.MTU() != minMTU {
+		t.Fatalf("the path started at %d", c.MTU())
+	}
+	builder := newPacketBuilder(c, c.path.Load())
+	builder.now = time.Unix(1700000000, 0)
+	c.packMTUProbe(builder, builder.now)
+	if len(builder.packets) != 1 || len(builder.packets[0].Data) != 1460 {
+		t.Fatalf("the probe did not respect the transport limit: %d packets", len(builder.packets))
+	}
+	if candidate, loaded := c.mtuState.next(c.MTU()); loaded && candidate > 1460 {
+		t.Fatalf("a candidate above the transport limit was queued: %d", candidate)
 	}
 }

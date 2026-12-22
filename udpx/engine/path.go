@@ -70,10 +70,7 @@ func (c *Conn) changeRemote(previous *Path, remote net.Addr, now time.Time) {
 	c.logDebug("peer moved from ", previous.Remote, " to ", remote)
 	c.tracePathChanged(remote, "peer_moved", 0)
 	if !sameHost(previous.Remote, remote) {
-		remembered, rememberedValid := c.loadRememberedMTU(remote)
-		c.mtuState = mtuState{}
-		c.mtuState.init(initialMTU(c.config.MTU, remote), c.config.MTU, remote, remembered, rememberedValid)
-		c.setMTU(c.mtuState.size)
+		c.initMTU(remote)
 	}
 	c.startPathChallenge(now)
 }
@@ -130,12 +127,13 @@ func (c *Conn) resetPathState(previous, next *Path, now time.Time) {
 	c.keepAliveAt = time.Time{}
 	c.pathFrames = nil
 	previousMTU := c.mtuState
+	limit := udpio.PayloadLimit(next.IO, next.Remote)
 	c.mtuState = mtuState{}
 	if sameHost(previous.Remote, next.Remote) {
-		c.mtuState.inherit(previousMTU, c.config.MTU, next.Remote)
+		c.mtuState.inherit(previousMTU, c.config.MTU, limit)
 	} else {
 		remembered, rememberedValid := c.loadRememberedMTU(next.Remote)
-		c.mtuState.init(initialMTU(c.config.MTU, next.Remote), c.config.MTU, next.Remote, remembered, rememberedValid)
+		c.mtuState.init(initialMTU(c.config.MTU, limit), c.config.MTU, limit, remembered, rememberedValid)
 	}
 	c.setMTU(c.mtuState.size)
 	c.initRecovery(c.mtuState.size)

@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sagernet/sing-quic/udpx/udpio"
 	"github.com/sagernet/sing-quic/udpx/wire"
 )
 
@@ -24,27 +25,36 @@ const (
 	mtuCacheLimit = 1024
 )
 
-var (
-	mtuCandidatesIPv4 = []int{defaultIPv4MTU, 1352, 1232, minMTU}
-	mtuCandidatesIPv6 = []int{defaultIPv6MTU, minMTU}
-)
+var mtuLadder = []int{1452, 1352, 1232, minMTU}
 
-func mtuCandidatesFor(remote net.Addr) []int {
-	if remoteIsIPv6(remote) {
-		return slices.Clone(mtuCandidatesIPv6)
+func normalizeMTULimit(limit int) int {
+	if limit < minMTU {
+		return minMTU
 	}
-	return slices.Clone(mtuCandidatesIPv4)
+	return limit
 }
 
-func candidatesBelow(configured int, remote net.Addr) []int {
-	return slices.DeleteFunc(mtuCandidatesFor(remote), func(candidate int) bool {
+func mtuCandidatesForLimit(limit int) []int {
+	limit = normalizeMTULimit(limit)
+	candidates := []int{limit}
+	for _, candidate := range mtuLadder {
+		if candidate < limit && candidate >= minMTU {
+			candidates = append(candidates, candidate)
+		}
+	}
+	return candidates
+}
+
+func candidatesBelow(configured, limit int) []int {
+	return slices.DeleteFunc(mtuCandidatesForLimit(limit), func(candidate int) bool {
 		return candidate >= configured
 	})
 }
 
-func initialMTU(configured int, remote net.Addr) int {
+func initialMTU(configured, limit int) int {
+	limit = normalizeMTULimit(limit)
 	if configured > 0 {
-		return min(max(configured, minMTU), maxMTU)
+		return min(max(configured, minMTU), limit)
 	}
 	return minMTU
 }
@@ -119,6 +129,7 @@ type mtuRetry struct {
 
 type mtuState struct {
 	size       int
+	limit      int
 	candidates []int
 	refused    []int
 	retries    []mtuRetry
@@ -128,14 +139,15 @@ type mtuState struct {
 	deadline   time.Time
 }
 
-func (m *mtuState) init(size, configured int, remote net.Addr, remembered int, rememberedValid bool) {
+func (m *mtuState) init(size, configured, limit int, remembered int, rememberedValid bool) {
+	m.limit = normalizeMTULimit(limit)
 	m.size = size
 	if configured > 0 {
-		m.candidates = candidatesBelow(configured, remote)
+		m.candidates = candidatesBelow(configured, m.limit)
 		return
 	}
-	m.candidates = mtuCandidatesFor(remote)
-	if !rememberedValid || !slices.Contains(m.candidates, remembered) {
+	m.candidates = mtuCandidatesForLimit(m.limit)
+	if !rememberedValid || remembered < minMTU || remembered > m.limit || !slices.Contains(m.candidates, remembered) {
 		return
 	}
 	ordered := make([]int, 0, len(m.candidates))
@@ -148,15 +160,16 @@ func (m *mtuState) init(size, configured int, remote net.Addr, remembered int, r
 	m.candidates = ordered
 }
 
-func (m *mtuState) inherit(previous mtuState, configured int, remote net.Addr) {
+func (m *mtuState) inherit(previous mtuState, configured, limit int) {
+	m.limit = normalizeMTULimit(limit)
 	m.refused = slices.Clone(previous.refused)
 	if configured > 0 {
-		m.size = min(max(previous.size, minMTU), initialMTU(configured, remote))
-		m.candidates = filterRefused(candidatesBelow(configured, remote), m.refused)
+		m.size = min(max(previous.size, minMTU), initialMTU(configured, m.limit))
+		m.candidates = filterRefused(candidatesBelow(configured, m.limit), m.refused)
 		return
 	}
-	m.size = max(initialMTU(0, remote), previous.size)
-	m.candidates = filterRefused(mtuCandidatesFor(remote), m.refused)
+	m.size = min(max(previous.size, minMTU), m.limit)
+	m.candidates = filterRefused(mtuCandidatesForLimit(m.limit), m.refused)
 }
 
 func filterRefused(candidates, refused []int) []int {
@@ -278,7 +291,7 @@ func (m *mtuState) revive(now time.Time) {
 }
 
 func (m *mtuState) insertCandidate(value int) {
-	if slices.Contains(m.candidates, value) {
+	if value < minMTU || value > m.limit || slices.Contains(m.candidates, value) {
 		return
 	}
 	index := 0
@@ -311,11 +324,20 @@ func (m *mtuState) dropFrom(value int) {
 	m.candidates = kept
 }
 
+func (c *Conn) mtuLimit() int {
+	path := c.path.Load()
+	if path == nil {
+		return udpio.DefaultPayloadLimit(nil)
+	}
+	return udpio.PayloadLimit(path.IO, path.Remote)
+}
+
 func (c *Conn) initMTU(remote net.Addr) {
 	remembered, rememberedValid := c.loadRememberedMTU(remote)
-	initial := initialMTU(c.config.MTU, remote)
+	limit := c.mtuLimit()
+	initial := initialMTU(c.config.MTU, limit)
 	c.mtuState = mtuState{}
-	c.mtuState.init(initial, c.config.MTU, remote, remembered, rememberedValid)
+	c.mtuState.init(initial, c.config.MTU, limit, remembered, rememberedValid)
 	c.setMTU(c.mtuState.size)
 }
 

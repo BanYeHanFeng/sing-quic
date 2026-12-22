@@ -33,14 +33,6 @@ func TestServiceAndClientOverFakeTCP(t *testing.T) {
 		t.Skip("fake TCP requires root")
 	}
 	port := pickFreeFakeTCPPort(t)
-	listenerConn, err := faketcp.Listen(faketcp.ListenOptions{
-		ListenAddr: netip.MustParseAddr("127.0.0.1"),
-		Port:       port,
-	})
-	if err != nil {
-		t.Skipf("fake TCP is unavailable: %v", err)
-	}
-	faketcp.IgnoreReset(listenerConn, true)
 	ctx := testContext(t, 30*time.Second)
 	handler := newTestHandler()
 	service, err := NewService[int](ServiceOptions{
@@ -50,6 +42,16 @@ func TestServiceAndClientOverFakeTCP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	service.UpdateUsers([]UserEntry[int]{{User: 0, Password: "password"}})
+	listenerConn, err := faketcp.Listen(faketcp.ListenOptions{
+		ListenAddr: netip.MustParseAddr("127.0.0.1"),
+		Port:       port,
+		Admit:      service.AdmitSyn,
+	})
+	if err != nil {
+		t.Skipf("fake TCP is unavailable: %v", err)
+	}
+	faketcp.IgnoreReset(listenerConn, true)
 	if err = service.Start(listenerConn); err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +59,6 @@ func TestServiceAndClientOverFakeTCP(t *testing.T) {
 		_ = service.Close()
 		_ = listenerConn.Close()
 	})
-	service.UpdateUsers([]UserEntry[int]{{User: 0, Password: "password"}})
 	server := M.ParseSocksaddrHostPort("127.0.0.1", port)
 	client, err := NewClient(ClientOptions{
 		Context:       ctx,

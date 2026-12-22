@@ -3,6 +3,7 @@ package udpx
 import (
 	"context"
 	"net"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -38,6 +39,7 @@ type Service[U comparable] struct {
 	deps        engine.Dependencies
 	usersAccess sync.RWMutex
 	userMap     map[[handshake.KeyIDLen]byte]userRecord[U]
+	syn         *synGate
 	listener    *engine.Listener
 }
 
@@ -72,21 +74,29 @@ func NewService[U comparable](options ServiceOptions) (*Service[U], error) {
 		config:     options.engineConfig(),
 		deps:       options.engineDependencies(),
 		userMap:    make(map[[handshake.KeyIDLen]byte]userRecord[U]),
+		syn:        newSynGate(),
 	}, nil
 }
 
 func (s *Service[U]) UpdateUsers(userList []UserEntry[U]) {
 	userMap := make(map[[handshake.KeyIDLen]byte]userRecord[U], len(userList))
+	credentials := make([]handshake.Credential, 0, len(userList))
 	for _, user := range userList {
 		credential := handshake.NewCredential(user.Password)
 		userMap[credential.KeyID()] = userRecord[U]{
 			credential: credential,
 			user:       user.User,
 		}
+		credentials = append(credentials, credential)
 	}
 	s.usersAccess.Lock()
 	s.userMap = userMap
 	s.usersAccess.Unlock()
+	s.syn.setCredentials(credentials)
+}
+
+func (s *Service[U]) AdmitSyn(isn uint32, from netip.AddrPort) bool {
+	return s.syn.admit(isn, from, time.Now())
 }
 
 func (s *Service[U]) Lookup(keyID [handshake.KeyIDLen]byte) (handshake.Credential, bool) {

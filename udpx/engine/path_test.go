@@ -53,21 +53,35 @@ func TestAddressComparisonWithIPv6Zone(t *testing.T) {
 	}
 }
 
-func TestMTUCandidatesFollowTheAddressFamily(t *testing.T) {
+func TestMTUCandidatesFollowTransportLimit(t *testing.T) {
 	v4 := &net.UDPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 1}
 	v6 := &net.UDPAddr{IP: net.ParseIP("2001:db8::1"), Port: 1}
 	mapped := &net.UDPAddr{IP: net.ParseIP("::ffff:10.0.0.1"), Port: 1}
-	if candidates := mtuCandidatesFor(v4); !slices.Equal(candidates, mtuCandidatesIPv4) {
-		t.Fatalf("ipv4 candidates: %v", candidates)
+	if limit := udpio.DefaultPayloadLimit(v4); limit != defaultIPv4MTU {
+		t.Fatalf("ipv4 UDP payload limit %d", limit)
 	}
-	if candidates := mtuCandidatesFor(mapped); !slices.Equal(candidates, mtuCandidatesIPv4) {
-		t.Fatalf("mapped candidates: %v", candidates)
+	if limit := udpio.DefaultPayloadLimit(mapped); limit != defaultIPv4MTU {
+		t.Fatalf("mapped UDP payload limit %d", limit)
 	}
-	if candidates := mtuCandidatesFor(v6); !slices.Equal(candidates, mtuCandidatesIPv6) {
-		t.Fatalf("ipv6 candidates: %v", candidates)
+	if limit := udpio.DefaultPayloadLimit(v6); limit != defaultIPv6MTU {
+		t.Fatalf("ipv6 UDP payload limit %d", limit)
+	}
+	for _, testCase := range []struct {
+		limit    int
+		expected []int
+	}{
+		{limit: 1472, expected: []int{1472, 1452, 1352, 1232, minMTU}},
+		{limit: 1460, expected: []int{1460, 1452, 1352, 1232, minMTU}},
+		{limit: 1452, expected: []int{1452, 1352, 1232, minMTU}},
+		{limit: 1440, expected: []int{1440, 1352, 1232, minMTU}},
+		{limit: minMTU, expected: []int{minMTU}},
+	} {
+		if candidates := mtuCandidatesForLimit(testCase.limit); !slices.Equal(candidates, testCase.expected) {
+			t.Fatalf("limit %d candidates: %v, want %v", testCase.limit, candidates, testCase.expected)
+		}
 	}
 	var state mtuState
-	state.init(initialMTU(0, v6), 0, v6, 0, false)
+	state.init(initialMTU(0, defaultIPv6MTU), 0, defaultIPv6MTU, 0, false)
 	if state.size != minMTU {
 		t.Fatalf("an ipv6 path started at %d", state.size)
 	}
@@ -75,7 +89,7 @@ func TestMTUCandidatesFollowTheAddressFamily(t *testing.T) {
 		t.Fatalf("an ipv6 path probes %d (%v)", candidate, loaded)
 	}
 	if candidate, loaded := state.next(defaultIPv6MTU); loaded {
-		t.Fatalf("an ipv6 path probed above its family maximum: %d", candidate)
+		t.Fatalf("an ipv6 path probed above its transport limit: %d", candidate)
 	}
 }
 
