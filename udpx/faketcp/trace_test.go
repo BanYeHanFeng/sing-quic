@@ -62,13 +62,13 @@ func TestClientTraceRecordsDrops(t *testing.T) {
 			queue:         queue,
 			mss:           1460,
 			pathMTU:       1500,
-			maxPayload:    1448,
 			state:         state,
 			localISN:      1000,
 			sndNext:       1001,
 			handshakeDone: make(chan struct{}),
 		}
-		conn.sequence.next = 1001
+		conn.maxPayload.Store(1448)
+		conn.recv.next = 1001
 		conn.window = newTCPWindow(linuxStackProfile, conn.localISN, conn.mss)
 		conn.window.negotiate(synOffer{scale: linuxWindowScale, sack: true, ts: true, tsVal: 1})
 		tracer := &recordingTracer{}
@@ -193,7 +193,7 @@ func TestListenerTraceRecordsDrops(t *testing.T) {
 	}
 	stream.window = newTCPWindow(linuxStackProfile, stream.localISN, stream.mss)
 	stream.window.negotiate(synOffer{scale: linuxWindowScale, sack: true, ts: true, tsVal: 1})
-	stream.sequence.next = 1001
+	stream.recv.next = 1001
 	connectionListener.streams[key] = stream
 	connectionTracer := &recordingTracer{}
 	connectionListener.SetRemoteTracer(HostUDPAddr(source), connectionTracer)

@@ -149,6 +149,11 @@ type sendScratch struct {
 	addrs6  []unix.RawSockaddrInet6
 }
 
+// Android kernels reject concurrent raw sends from one process with EPERM,
+// so every raw send is serialized. That also keeps segments on the wire in
+// sequence order.
+var rawSendMutex sync.Mutex
+
 var sendScratchPool = sync.Pool{
 	New: func() any {
 		return &sendScratch{
@@ -296,14 +301,27 @@ func newRawSocket(localIP netip.Addr, bindInterface string, routingMark uint32, 
 
 type rawPacketHandler func(data []byte, owner *rawBuffer, arrivalIndex uint32, now time.Time) bool
 
-func (s *rawSocket) start(handler rawPacketHandler) {
+func (s *rawSocket) start(handler rawPacketHandler, onError func(error)) {
 	s.mu.Lock()
 	s.started = true
 	s.mu.Unlock()
-	go s.readLoop(handler)
+	go s.readLoop(handler, onError)
 }
 
-func (s *rawSocket) readLoop(handler rawPacketHandler) {
+func (s *rawSocket) reportReadFailure(onError func(error), cause error) {
+	if onError == nil {
+		return
+	}
+	s.mu.RLock()
+	closed := s.closed
+	s.mu.RUnlock()
+	if closed {
+		return
+	}
+	onError(os.NewSyscallError("recv", cause))
+}
+
+func (s *rawSocket) readLoop(handler rawPacketHandler, onError func(error)) {
 	defer close(s.done)
 	events := make([]unix.EpollEvent, 32)
 	slots := make([]recvSlot, s.recvBatch)
@@ -323,6 +341,7 @@ func (s *rawSocket) readLoop(handler rawPacketHandler) {
 			if err == unix.EINTR {
 				continue
 			}
+			s.reportReadFailure(onError, err)
 			return
 		}
 		for index := range count {
@@ -342,6 +361,7 @@ func (s *rawSocket) readLoop(handler rawPacketHandler) {
 					if recvErr == unix.EAGAIN || recvErr == unix.EWOULDBLOCK {
 						break
 					}
+					s.reportReadFailure(onError, recvErr)
 					return
 				}
 				if received == 0 {
@@ -485,6 +505,8 @@ func (s *rawSocket) sendFrames(segments []segmentSpec) (int, error) {
 	if len(segments) == 0 {
 		return 0, nil
 	}
+	rawSendMutex.Lock()
+	defer rawSendMutex.Unlock()
 	scratch := sendScratchPool.Get().(*sendScratch)
 	defer sendScratchPool.Put(scratch)
 	sent := 0

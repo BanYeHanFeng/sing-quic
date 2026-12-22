@@ -201,20 +201,18 @@ func (w *tcpWindow) receiveWindow() uint32 {
 	return w.size
 }
 
-func synWindowField(mss uint16, server bool, timestamp bool) uint16 {
-	value := uint32(mss)
-	if server && timestamp && value > tcpTimestampOptionLen {
-		value -= tcpTimestampOptionLen
-	}
-	if value == 0 {
+// synWindowField mirrors tcp_select_initial_window: the window advertised in
+// a SYN/SYN-ACK is rounded down to a multiple of the announced MSS.
+func synWindowField(mss uint16) uint16 {
+	if mss == 0 {
 		return 0xffff
 	}
-	return uint16(65535 - 65535%value)
+	return uint16(65535 / uint32(mss) * uint32(mss))
 }
 
-func (w *tcpWindow) field(flags uint8, server bool) uint16 {
+func (w *tcpWindow) field(flags uint8) uint16 {
 	if flags&tcpFlagSYN != 0 {
-		return synWindowField(w.mss, server, w.timestamp)
+		return synWindowField(w.mss)
 	}
 	size := w.receiveWindow()
 	free := size - min(w.unread, size/4)
@@ -244,16 +242,12 @@ func (w *tcpWindow) arrived(length int) {
 	w.tuned = 0
 }
 
-func (w *tcpWindow) nextHeader(flags uint8, server bool, options []byte) segmentHeader {
-	var ipID uint16
-	if !(server && flags&tcpFlagSYN != 0) {
-		w.ipID++
-		ipID = w.ipID
-	}
+func (w *tcpWindow) nextHeader(flags uint8, options []byte) segmentHeader {
+	w.ipID++
 	header := segmentHeader{
 		ttl:     w.stack.ttl,
-		ipID:    ipID,
-		window:  w.field(flags, server),
+		ipID:    w.ipID,
+		window:  w.field(flags),
 		options: options,
 	}
 	if flags&tcpFlagSYN == 0 && w.timestamp {

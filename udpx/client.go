@@ -210,6 +210,10 @@ func (c *Client) dialSameTransport() (net.PacketConn, net.PacketConn, net.Addr, 
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	if establishErr := faketcp.Establish(packetConn); establishErr != nil {
+		_ = packetConn.Close()
+		return nil, nil, nil, E.Cause(establishErr, "establish fake TCP")
+	}
 	remote := &net.UDPAddr{
 		IP:   route.Server.Addr().AsSlice(),
 		Port: int(route.Server.Port()),

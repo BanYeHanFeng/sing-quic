@@ -284,14 +284,3 @@ func parseTCP(tcp []byte, srcAddr, dstAddr netip.Addr, ttl uint8, ipID uint16) (
 		payload:   tcp[dataOffset:],
 	}, true
 }
-
-type sequenceState struct {
-	next uint32
-}
-
-func (s *sequenceState) advance(seq uint32, length int) {
-	next := seq + uint32(length)
-	if int32(next-s.next) > 0 {
-		s.next = next
-	}
-}

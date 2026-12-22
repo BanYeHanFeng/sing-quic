@@ -87,7 +87,7 @@ func testServerSynHeader() segmentHeader {
 	offer := parseSynOptions(clientSynOptions(1460, 1))
 	return segmentHeader{
 		ttl:     linuxTTL,
-		window:  synWindowField(1460, true, offer.ts),
+		window:  synWindowField(1460),
 		options: serverSynOptions(1460, offer, 2),
 		ipID:    0,
 	}
@@ -96,7 +96,7 @@ func testServerSynHeader() segmentHeader {
 func testServerHeader(flags uint8, ipID uint16) segmentHeader {
 	window := uint16(linuxWindow >> linuxWindowScale)
 	if flags&tcpFlagSYN != 0 {
-		window = synWindowField(1460, true, true)
+		window = synWindowField(1460)
 	}
 	return segmentHeader{
 		ttl:    linuxTTL,
@@ -980,7 +980,7 @@ func TestClientSequenceDoesNotAdvanceOnSendFailure(t *testing.T) {
 func testClientSynHeader() segmentHeader {
 	return segmentHeader{
 		ttl:     linuxTTL,
-		window:  synWindowField(1460, false, false),
+		window:  synWindowField(1460),
 		options: clientSynOptions(1460, 1),
 	}
 }
@@ -1021,7 +1021,7 @@ func TestClientResetFollowsRFC5961(t *testing.T) {
 		conn.mu.Unlock()
 		t.Fatal("fake TCP handshake did not complete")
 	}
-	next := conn.sequence.next
+	next := conn.recv.next
 	conn.mu.Unlock()
 	conn.socket.close()
 	conn.ignoreReset.Store(false)
@@ -1085,10 +1085,10 @@ func TestListenerResetFollowsRFC5961(t *testing.T) {
 	listener.ignoreReset.Store(true)
 	src := netip.MustParseAddrPort("127.0.0.1:20400")
 	stream := establishListenerStream(t, listener, src, 5000)
-	listener.ignoreReset.Store(false)
 	listener.socket4.close()
+	listener.ignoreReset.Store(false)
 	dst := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), serverPort)
-	next := stream.sequence.next
+	next := stream.recv.next
 	if got, want := stream.window.receiveWindow(), uint32(linuxWindow); got != want {
 		t.Fatalf("established server window %d, want %d", got, want)
 	}
@@ -1130,7 +1130,7 @@ func TestListenerKeepsEstablishedStreamOnNewSyn(t *testing.T) {
 	if current, loaded := listener.streams[stream.key]; !loaded || current != stream || stream.closed {
 		t.Fatal("a SYN with another ISN evicted the established stream")
 	}
-	data := buildSegment(src, dst, stream.sequence.next, 0, tcpFlagACK|tcpFlagPSH, testClientHeader(2), []byte("still alive"))
+	data := buildSegment(src, dst, stream.recv.next, 0, tcpFlagACK|tcpFlagPSH, testClientHeader(2), []byte("still alive"))
 	listener.handleRawPacket(data, nil, 0, time.Now())
 	packet, err := listener.ReadPacket()
 	if err != nil {
@@ -1216,8 +1216,8 @@ func TestPathMTUOptions(t *testing.T) {
 	defer listenerConn.Close()
 	listener := listenerConn.(*Listener)
 	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 20450}
-	if limit := listener.MaxPayload(remote); limit != 1368 {
-		t.Fatalf("listener payload limit %d, want 1368", limit)
+	if limit := listener.MaxPayload(remote); limit != 1366 {
+		t.Fatalf("listener payload limit %d, want 1366", limit)
 	}
 	serverAddr := netip.MustParseAddrPort("127.0.0.1:" + strconv.Itoa(int(serverPort)))
 	client, err := Dial(context.Background(), ClientOptions{
@@ -1231,10 +1231,10 @@ func TestPathMTUOptions(t *testing.T) {
 		t.Fatalf("dial: %v", err)
 	}
 	defer client.Close()
-	if limit := client.(*clientConn).MaxPayload(nil); limit != 1368 {
-		t.Fatalf("client payload limit %d, want 1368", limit)
+	if limit := client.(*clientConn).MaxPayload(nil); limit != 1366 {
+		t.Fatalf("client payload limit %d, want 1366", limit)
 	}
-	if _, err = client.WriteTo(make([]byte, 1369), remote); !errors.Is(err, syscall.EMSGSIZE) {
+	if _, err = client.WriteTo(make([]byte, 1367), remote); !errors.Is(err, syscall.EMSGSIZE) {
 		t.Fatalf("expected EMSGSIZE, got %v", err)
 	}
 }

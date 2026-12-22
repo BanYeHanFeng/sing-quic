@@ -2,7 +2,7 @@ package faketcp
 
 import "sync"
 
-const rawBufferSize = 2048
+const rawBufferSize = 65600
 
 type rawBuffer struct {
 	data []byte

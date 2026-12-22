@@ -115,7 +115,7 @@ func TestSegmentHandshakeOptions(t *testing.T) {
 	if !bytes.Equal(options, wantClient) {
 		t.Fatalf("client SYN options %x, want %x", options, wantClient)
 	}
-	frame := buildSegment(src, dst, 1000, 0, tcpFlagSYN, segmentHeader{ttl: linuxTTL, window: synWindowField(1460, false, false), options: options}, nil)
+	frame := buildSegment(src, dst, 1000, 0, tcpFlagSYN, segmentHeader{ttl: linuxTTL, window: synWindowField(1460), options: options}, nil)
 	parsed, ok := parseSegment(frame)
 	if !ok {
 		t.Fatal("failed to parse SYN")
@@ -160,14 +160,14 @@ func TestFingerprintProfiles(t *testing.T) {
 	clientOffer := synOffer{scale: linuxWindowScale, sack: true, ts: true, tsVal: 555}
 	client := newTCPWindow(linuxStackProfile, 0x12345678, 1460)
 	client.negotiate(clientOffer)
-	syn := client.nextHeader(tcpFlagSYN, false, clientSynOptions(1460, 123))
-	if syn.ttl != linuxTTL || syn.window != synWindowField(1460, false, false) {
+	syn := client.nextHeader(tcpFlagSYN, clientSynOptions(1460, 123))
+	if syn.ttl != linuxTTL || syn.window != synWindowField(1460) {
 		t.Fatalf("client SYN header %+v", syn)
 	}
 	if syn.window != 64240 {
 		t.Fatalf("IPv4 client SYN window %d, want 64240", syn.window)
 	}
-	first := client.nextHeader(tcpFlagACK|tcpFlagPSH, false, nil)
+	first := client.nextHeader(tcpFlagACK|tcpFlagPSH, nil)
 	if first.ttl != linuxTTL || first.ipID != syn.ipID+1 {
 		t.Fatalf("client data header %+v after %+v", first, syn)
 	}
@@ -178,7 +178,7 @@ func TestFingerprintProfiles(t *testing.T) {
 		t.Fatalf("client data timestamp %+v", first.timestamp)
 	}
 	client.arrived(linuxWindow / 2)
-	grown := client.nextHeader(tcpFlagACK, false, nil)
+	grown := client.nextHeader(tcpFlagACK, nil)
 	grownSize := min(2*linuxWindow, linuxMaxWindow)
 	free := grownSize - min(linuxWindow/2, grownSize/4)
 	if grown.window != uint16(free>>linuxWindowScale) {
@@ -186,29 +186,26 @@ func TestFingerprintProfiles(t *testing.T) {
 	}
 	server := newTCPWindow(linuxStackProfile, 0x87654321, 1460)
 	server.negotiate(parseSynOptions(clientSynOptions(1460, 123)))
-	synAck := server.nextHeader(tcpFlagSYN|tcpFlagACK, true, serverSynOptions(1460, synOffer{scale: linuxWindowScale, sack: true, ts: true, tsVal: 123}, 456))
-	if synAck.ttl != linuxTTL || synAck.ipID != 0 {
+	synAck := server.nextHeader(tcpFlagSYN|tcpFlagACK, serverSynOptions(1460, synOffer{scale: linuxWindowScale, sack: true, ts: true, tsVal: 123}, 456))
+	if synAck.ttl != linuxTTL || synAck.ipID == 0 {
 		t.Fatalf("server SYN-ACK header %+v", synAck)
 	}
-	if synAck.window != synWindowField(1460, true, true) || synAck.window != 65160 {
-		t.Fatalf("IPv4 server SYN-ACK window %d, want 65160", synAck.window)
+	if synAck.window != synWindowField(1460) || synAck.window != 64240 {
+		t.Fatalf("IPv4 server SYN-ACK window %d, want 64240", synAck.window)
 	}
-	serverData := server.nextHeader(tcpFlagACK|tcpFlagPSH, true, nil)
-	if serverData.ttl != linuxTTL || serverData.ipID == 0 || serverData.window != uint16(linuxWindow>>linuxWindowScale) {
+	serverData := server.nextHeader(tcpFlagACK|tcpFlagPSH, nil)
+	if serverData.ttl != linuxTTL || serverData.ipID != synAck.ipID+1 || serverData.window != uint16(linuxWindow>>linuxWindowScale) {
 		t.Fatalf("server data header %+v", serverData)
 	}
 	if !serverData.timestamp.enabled || serverData.timestamp.echo != 123 || serverData.timestamp.value == 0 {
 		t.Fatalf("server data timestamp %+v", serverData.timestamp)
 	}
-	if got := synWindowField(1440, false, false); got != 64800 {
-		t.Fatalf("IPv6 client SYN window %d, want 64800", got)
-	}
-	if got := synWindowField(1440, true, true); got != 64260 {
-		t.Fatalf("IPv6 server SYN-ACK window %d, want 64260", got)
+	if got := synWindowField(1440); got != 64800 {
+		t.Fatalf("IPv6 SYN window %d, want 64800", got)
 	}
 	unscaled := newTCPWindow(linuxStackProfile, 1, 1460)
 	unscaled.negotiate(synOffer{scale: -1})
-	if field := unscaled.nextHeader(tcpFlagACK, false, nil).window; field != uint16(linuxWindow) {
+	if field := unscaled.nextHeader(tcpFlagACK, nil).window; field != uint16(linuxWindow) {
 		t.Fatalf("unscaled window field %d, want %d", field, uint16(linuxWindow))
 	}
 }
@@ -276,24 +273,6 @@ func TestSegmentRejectsMalformed(t *testing.T) {
 	}
 }
 
-func TestSequenceStateWrapAround(t *testing.T) {
-	t.Parallel()
-	var state sequenceState
-	state.next = 0xfffffffe
-	state.advance(0xfffffffe, 10)
-	if state.next != 8 {
-		t.Fatalf("expected wrapped next sequence 8, got %d", state.next)
-	}
-	state.advance(0xffffff00, 10)
-	if state.next != 8 {
-		t.Fatalf("late segment moved next sequence to %d", state.next)
-	}
-	state.advance(3, 10)
-	if state.next != 13 {
-		t.Fatalf("expected next sequence 13, got %d", state.next)
-	}
-}
-
 func TestPacketQueueDeadline(t *testing.T) {
 	t.Parallel()
 	queue := newPacketQueue(2)
@@ -338,7 +317,7 @@ func BenchmarkBuildSegmentHeader(b *testing.B) {
 	b.ReportAllocs()
 	b.SetBytes(int64(len(payload)))
 	for range b.N {
-		if _, ok := buildSegmentHeader(header, src, dst, 1, 2, tcpFlagACK|tcpFlagPSH, segmentHeader{ttl: linuxTTL, window: synWindowField(1460, false, false)}, payload); !ok {
+		if _, ok := buildSegmentHeader(header, src, dst, 1, 2, tcpFlagACK|tcpFlagPSH, segmentHeader{ttl: linuxTTL, window: synWindowField(1460)}, payload); !ok {
 			b.Fatal("build failed")
 		}
 	}
@@ -348,7 +327,7 @@ func BenchmarkParseSegment(b *testing.B) {
 	segment := buildSegment(
 		netip.MustParseAddrPort("192.0.2.1:12345"),
 		netip.MustParseAddrPort("198.51.100.2:443"),
-		1, 2, tcpFlagACK|tcpFlagPSH, segmentHeader{ttl: linuxTTL, window: synWindowField(1460, false, false)}, make([]byte, 1400),
+		1, 2, tcpFlagACK|tcpFlagPSH, segmentHeader{ttl: linuxTTL, window: synWindowField(1460)}, make([]byte, 1400),
 	)
 	b.ReportAllocs()
 	b.SetBytes(int64(len(segment)))
@@ -374,7 +353,7 @@ func TestSegmentHeaderReuseChecksum(t *testing.T) {
 		for round := range 4 {
 			payload := []byte("reused header buffer payload")
 			options := clientSynOptions(1460, 12345)
-			frame, ok := buildSegmentHeader(buffer, src, dst, uint32(1000+round), 2000, tcpFlagACK|tcpFlagPSH, segmentHeader{ttl: linuxTTL, window: synWindowField(1460, false, false), options: options}, payload)
+			frame, ok := buildSegmentHeader(buffer, src, dst, uint32(1000+round), 2000, tcpFlagACK|tcpFlagPSH, segmentHeader{ttl: linuxTTL, window: synWindowField(1460), options: options}, payload)
 			if !ok {
 				t.Fatal("build failed")
 			}

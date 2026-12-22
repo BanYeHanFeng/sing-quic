@@ -26,17 +26,16 @@ import (
 var ErrUnsupported = E.New("faketcp: only supported on Linux")
 
 const (
-	defaultHandshakeTimeout     = 10 * time.Second
-	handshakeRetransmitInterval = 250 * time.Millisecond
-	clientQueueLimit            = 1024
-	listenerQueueLimit          = 2048
-	streamIdleTimeout           = 10 * time.Minute
-	maxConcurrentStreams        = 4096
-	maxHalfOpenStreams          = 1024
-	sweepInterval               = 30 * time.Second
-	streamHandshakeTimeout      = 10 * time.Second
-	synRatePerSecond            = 10
-	synBurstSize                = 20
+	defaultHandshakeTimeout = 10 * time.Second
+	clientQueueLimit        = 1024
+	listenerQueueLimit      = 2048
+	streamIdleTimeout       = 10 * time.Minute
+	maxConcurrentStreams    = 4096
+	maxHalfOpenStreams      = 1024
+	sweepInterval           = 30 * time.Second
+	streamHandshakeTimeout  = 10 * time.Second
+	synRatePerSecond        = 10
+	synBurstSize            = 20
 )
 
 type Route struct {
@@ -218,6 +217,35 @@ func (q *packetQueue) pop() (receivedPacket, error) {
 			<-q.changed
 		}
 	}
+}
+
+// pushPayload delivers the datagrams carried by one TCP segment payload.
+// Normally that is a single framed datagram; when the kernel coalesced
+// several segments into a GRO packet the payload holds several, which are
+// unpacked into separate datagrams here.
+func (q *packetQueue) pushPayload(payload []byte, owner *rawBuffer, addr *net.UDPAddr, tracer udpio.Tracer, seg *segment) bool {
+	frames, framed := splitFrames(payload)
+	if !framed {
+		if q.push(receivedPacket{data: payload, owner: owner, addr: addr}) {
+			return owner != nil
+		}
+		recordDrop(tracer, seg, "queue_full")
+		return false
+	}
+	if len(frames) == 1 {
+		if q.push(receivedPacket{data: frames[0], owner: owner, addr: addr}) {
+			return owner != nil
+		}
+		recordDrop(tracer, seg, "queue_full")
+		return false
+	}
+	for _, frame := range frames {
+		if !q.push(receivedPacket{data: append([]byte(nil), frame...), addr: addr}) {
+			recordDrop(tracer, seg, "queue_full")
+			return false
+		}
+	}
+	return false
 }
 
 func (q *packetQueue) read(buffer []byte) (int, net.Addr, error) {
