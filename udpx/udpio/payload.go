@@ -19,7 +19,24 @@ type PayloadLimiter interface {
 	MaxPayload(remote net.Addr) int
 }
 
+func ClampPathMTUForAddr(addr netip.Addr, pathMTU int) int {
+	minMTU := minIPv4PathMTU
+	if !addr.Unmap().Is4() {
+		minMTU = minIPv6PathMTU
+	}
+	if pathMTU < minMTU || pathMTU > StandardPathMTU {
+		return StandardPathMTU
+	}
+	return pathMTU
+}
+
 func ClampPathMTU(remote net.Addr, pathMTU int) int {
+	if remote == nil {
+		return StandardPathMTU
+	}
+	if addrPort, err := netip.ParseAddrPort(remote.String()); err == nil {
+		return ClampPathMTUForAddr(addrPort.Addr(), pathMTU)
+	}
 	minMTU := minIPv4PathMTU
 	if remoteIsIPv6(remote) {
 		minMTU = minIPv6PathMTU

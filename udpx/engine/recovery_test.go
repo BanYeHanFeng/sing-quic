@@ -50,7 +50,7 @@ func newRecoveryUnit(t *testing.T, deps Dependencies, config Config) *recoveryUn
 		Send:    sendCipher,
 		Recv:    recvCipher,
 	}
-	conn := newConn(socket, udpio.New(socket), result, socket.remoteAddr, config, deps, true, false)
+	conn := newConn(socket, udpio.New(socket), result, socket.remoteAddr, config, deps, true, false, nil)
 	conn.handler = newTestHandler()
 	return &recoveryUnit{conn: conn, socket: socket, decrypt: decrypt}
 }

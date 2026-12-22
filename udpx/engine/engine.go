@@ -241,6 +241,7 @@ type Conn struct {
 	path                      atomic.Pointer[Path]
 	mtu                       atomic.Int64
 	tracer                    *trace.Recorder
+	detachTracer              func()
 	mtuState                  mtuState
 	pathChallenge             uint64
 	pathChallengeSet          bool
@@ -406,7 +407,7 @@ type pendingFrame struct {
 	kind frameKind
 }
 
-func newConn(socket net.PacketConn, io udpio.Conn, result *handshake.Result, remote net.Addr, config Config, deps Dependencies, initiator bool, ownsSocket bool) *Conn {
+func newConn(socket net.PacketConn, io udpio.Conn, result *handshake.Result, remote net.Addr, config Config, deps Dependencies, initiator bool, ownsSocket bool, tracer *trace.Recorder) *Conn {
 	config = config.withDefaults()
 	deps = deps.withDefaults()
 	ctx, cancel := context.WithCancelCause(context.Background())
@@ -462,7 +463,13 @@ func newConn(socket net.PacketConn, io udpio.Conn, result *handshake.Result, rem
 		role = "client"
 		groupID = result.LocalID
 	}
-	c.tracer = trace.New(deps.Trace, role, cidHex(groupID), deps.Logger)
+	if tracer == nil {
+		tracer = trace.New(deps.Trace, role, cidHex(groupID), deps.Logger)
+	}
+	c.tracer = tracer
+	if c.tracer != nil {
+		c.detachTracer = attachConnectionTracer(socket, remote, initiator, c.tracer)
+	}
 	c.traceConnectionStarted(role, result, remote, mtu)
 	c.logDebug("connection up local=", c.logTag, " client=", initiator, " remote=", remote, " mtu=", mtu)
 	return c
@@ -1079,7 +1086,7 @@ func (c *Conn) sendFrames(frames []pendingFrame) (sentPing bool, sentClose bool,
 			c.logDebug("build packet: ", err)
 			break
 		}
-		meta.trace, meta.traceRanges = c.traceFrames(payload)
+		meta.trace = c.traceFrames(payload)
 		c.sendPN++
 		for _, kind := range included {
 			switch kind {
@@ -1294,6 +1301,7 @@ func (c *Conn) handleInbound(packet *inboundPacket, now time.Time) {
 	}
 	cipher := c.recvCipher.Load()
 	if cipher == nil {
+		c.tracePacketDropped(packetNumber, len(packet.raw), "no_cipher")
 		return
 	}
 	payload, err := cipher.Open(c.payloadScratch[:0], packet.raw[:packet.headerLen], packetNumber, packet.raw[packet.headerLen:])
@@ -1307,21 +1315,24 @@ func (c *Conn) handleInbound(packet *inboundPacket, now time.Time) {
 
 func (c *Conn) handlePayload(packet *inboundPacket, payload []byte, packetNumber uint64, now time.Time) {
 	if c.tracer == nil {
-		c.processPayload(nil, nil, packet, payload, packetNumber, now)
+		c.processPayload(nil, packet, payload, packetNumber, now)
 		return
 	}
 	var traceFrames []trace.Frame
-	var traceRanges [][2]uint64
-	c.processPayload(&traceFrames, &traceRanges, packet, payload, packetNumber, now)
+	c.processPayload(&traceFrames, packet, payload, packetNumber, now)
+	source := ""
+	if packet.source != nil {
+		source = packet.source.String()
+	}
 	c.tracer.Record("transport:packet_received", trace.Packet{
 		PacketNumber: packetNumber,
+		Source:       source,
 		Length:       len(packet.raw),
 		Frames:       traceFrames,
-		AckRanges:    traceRanges,
 	})
 }
 
-func (c *Conn) processPayload(traceFrames *[]trace.Frame, traceRanges *[][2]uint64, packet *inboundPacket, payload []byte, packetNumber uint64, now time.Time) {
+func (c *Conn) processPayload(traceFrames *[]trace.Frame, packet *inboundPacket, payload []byte, packetNumber uint64, now time.Time) {
 	c.recvPN.Update(packetNumber)
 	outOfOrder := c.rx.accept(packetNumber, now)
 	c.statsPacketsReceived.Add(1)
@@ -1334,7 +1345,7 @@ func (c *Conn) processPayload(traceFrames *[]trace.Frame, traceRanges *[][2]uint
 	for decoder.Next() {
 		frame := decoder.Frame()
 		if traceFrames != nil {
-			*traceFrames, *traceRanges = trace.AppendFrame(*traceFrames, *traceRanges, frame)
+			*traceFrames = trace.AppendFrame(*traceFrames, frame)
 		}
 		info := wire.FrameInfo(frame.Type)
 		if !info.Known {
@@ -1511,6 +1522,10 @@ func (c *Conn) finalize() {
 	c.recvCipher.Store(nil)
 	c.traceConnectionClosed(cause)
 	c.logDebug("connection closed: ", cause)
+	if c.detachTracer != nil {
+		c.detachTracer()
+		c.detachTracer = nil
+	}
 	c.tracer.Close()
 	if c.onClose != nil {
 		c.onClose()

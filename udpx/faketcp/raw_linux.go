@@ -26,10 +26,13 @@ import (
 const Supported = true
 
 const (
-	rawBatchSize        = 64
-	rawSocketBufferSize = 1 << 20
-	maxSegmentHeaderLen = 128
-	rawOOBLength        = 128
+	rawBatchSize             = 64
+	rawSocketBufferSize      = 1 << 20
+	maxSegmentHeaderLen      = 128
+	rawOOBLength             = 128
+	routeLookupPort          = 9
+	defaultEphemeralPortLow  = 32768
+	defaultEphemeralPortHigh = 60999
 )
 
 type bpfFilter struct {
@@ -444,7 +447,7 @@ func (s *rawSocket) receiveBatch(slots []recvSlot, iovs []unix.Iovec, msgs []mms
 			header[0] = 0x60
 			binary.BigEndian.PutUint16(header[4:6], uint16(length))
 			header[6] = ipProtocolTCP
-			header[7] = serverTTL
+			header[7] = linuxTTL
 			srcBytes := srcAddr.As16()
 			copy(header[8:24], srcBytes[:])
 			dstBytes := dstAddr.As16()
@@ -694,16 +697,16 @@ func DefaultSourcePortRange() (uint16, uint16) {
 func kernelEphemeralPortRange() (uint16, uint16) {
 	content, err := os.ReadFile("/proc/sys/net/ipv4/ip_local_port_range")
 	if err != nil {
-		return 32768, 60999
+		return defaultEphemeralPortLow, defaultEphemeralPortHigh
 	}
 	fields := strings.Fields(string(content))
 	if len(fields) != 2 {
-		return 32768, 60999
+		return defaultEphemeralPortLow, defaultEphemeralPortHigh
 	}
 	low, errLow := strconv.ParseUint(fields[0], 10, 16)
 	high, errHigh := strconv.ParseUint(fields[1], 10, 16)
 	if errLow != nil || errHigh != nil || low > high {
-		return 32768, 60999
+		return defaultEphemeralPortLow, defaultEphemeralPortHigh
 	}
 	return uint16(low), uint16(high)
 }
@@ -759,7 +762,7 @@ func queryPathMTU(local, remote netip.Addr, bindInterface string, routingMark ui
 			return controlErr
 		}
 	}
-	conn, err := dialer.Dial(network, netip.AddrPortFrom(remote, 9).String())
+	conn, err := dialer.Dial(network, netip.AddrPortFrom(remote, routeLookupPort).String())
 	if err != nil {
 		return udpio.StandardPathMTU
 	}

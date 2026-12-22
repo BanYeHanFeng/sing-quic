@@ -21,6 +21,10 @@ type Releaser interface {
 	Release()
 }
 
+type Tracer interface {
+	Record(name string, data any)
+}
+
 type Packet struct {
 	Data        []byte
 	Addr        net.Addr

@@ -85,6 +85,10 @@ func (h *ClientHandshake) Hello() []byte {
 	return h.hello
 }
 
+func (h *ClientHandshake) LocalID() wire.CID {
+	return h.localID
+}
+
 func (h *ClientHandshake) HandleResponse(packet []byte) (*Result, error) {
 	if h.closed {
 		return nil, ErrHandshakeClosed

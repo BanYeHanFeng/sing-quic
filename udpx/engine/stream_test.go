@@ -819,6 +819,6 @@ func newUnitConn(t *testing.T, initiator bool) *Conn {
 		Recv:    recvCipher,
 	}
 	deps := Dependencies{}
-	conn := newConn(socket, udpio.New(socket), result, socket.remoteAddr, Config{}, deps, initiator, true)
+	conn := newConn(socket, udpio.New(socket), result, socket.remoteAddr, Config{}, deps, initiator, true, nil)
 	return conn
 }

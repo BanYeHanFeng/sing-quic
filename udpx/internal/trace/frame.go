@@ -7,131 +7,45 @@ import (
 )
 
 type Frame struct {
-	FrameType     string  `json:"frame_type"`
-	Length        int     `json:"length"`
-	StreamID      uint64  `json:"stream_id,omitempty"`
-	Offset        uint64  `json:"offset,omitempty"`
-	Fin           bool    `json:"fin,omitempty"`
-	Maximum       uint64  `json:"maximum,omitempty"`
-	Bidirectional bool    `json:"-"`
-	ErrorCode     uint64  `json:"error_code,omitempty"`
-	FinalSize     uint64  `json:"final_size,omitempty"`
-	AckDelay      float64 `json:"ack_delay,omitempty"`
-	RangesStart   uint16  `json:"-"`
-	RangesCount   uint16  `json:"-"`
-	Datagram      bool    `json:"-"`
-	MessageID     uint64  `json:"message_id,omitempty"`
-	Index         int     `json:"index,omitempty"`
-	Total         int     `json:"total,omitempty"`
+	FrameType     string      `json:"frame_type"`
+	Length        int         `json:"length"`
+	StreamID      uint64      `json:"stream_id,omitempty"`
+	Offset        uint64      `json:"offset,omitempty"`
+	Fin           bool        `json:"fin,omitempty"`
+	Maximum       uint64      `json:"maximum,omitempty"`
+	Bidirectional bool        `json:"bidirectional,omitempty"`
+	ErrorCode     uint64      `json:"error_code,omitempty"`
+	FinalSize     uint64      `json:"final_size,omitempty"`
+	AckDelay      float64     `json:"ack_delay,omitempty"`
+	AckedRanges   [][2]uint64 `json:"acked_ranges,omitempty"`
+	Datagram      bool        `json:"-"`
+	MessageID     uint64      `json:"message_id,omitempty"`
+	Index         int         `json:"index,omitempty"`
+	Total         int         `json:"total,omitempty"`
 }
 
-func (f Frame) AppendTraceJSON(dst []byte) []byte {
-	return f.appendTraceJSON(dst, nil)
+func asMillis(duration time.Duration) float64 {
+	return float64(duration) / float64(time.Millisecond)
 }
 
-func (f Frame) appendTraceJSON(dst []byte, ranges [][2]uint64) []byte {
-	dst = append(dst, '{')
-	dst = appendStringField(dst, false, "frame_type", f.FrameType)
-	dst = appendIntField(dst, true, "length", f.Length)
-	if f.StreamID != 0 {
-		dst = appendUintField(dst, true, "stream_id", f.StreamID)
-	}
-	if f.Offset != 0 {
-		dst = appendUintField(dst, true, "offset", f.Offset)
-	}
-	if f.Fin {
-		dst = appendBoolField(dst, true, "fin", true)
-	}
-	if f.Maximum != 0 {
-		dst = appendUintField(dst, true, "maximum", f.Maximum)
-	}
-	if f.Bidirectional {
-		dst = appendStringField(dst, true, "stream_type", "bidirectional")
-	}
-	if f.ErrorCode != 0 {
-		dst = appendUintField(dst, true, "error_code", f.ErrorCode)
-	}
-	if f.FinalSize != 0 {
-		dst = appendUintField(dst, true, "final_size", f.FinalSize)
-	}
-	if f.AckDelay != 0 {
-		dst = appendFloatField(dst, true, "ack_delay", f.AckDelay)
-	}
-	if f.RangesCount > 0 && int(f.RangesStart)+int(f.RangesCount) <= len(ranges) {
-		acked := ranges[f.RangesStart : int(f.RangesStart)+int(f.RangesCount)]
-		dst = appendKey(dst, true, "acked_ranges")
-		dst = append(dst, '[')
-		for index, span := range acked {
-			if index > 0 {
-				dst = append(dst, ',')
-			}
-			dst = append(dst, '[')
-			dst = appendUintRaw(dst, span[0])
-			dst = append(dst, ',')
-			dst = appendUintRaw(dst, span[1])
-			dst = append(dst, ']')
-		}
-		dst = append(dst, ']')
-	}
-	if f.Datagram {
-		dst = appendUintField(dst, true, "message_id", f.MessageID)
-		dst = appendIntField(dst, true, "index", f.Index)
-		dst = appendIntField(dst, true, "total", f.Total)
-	}
-	return append(dst, '}')
-}
-
-func appendUintRaw(dst []byte, value uint64) []byte {
-	if value == 0 {
-		return append(dst, '0')
-	}
-	var buffer [20]byte
-	index := len(buffer)
-	for value > 0 {
-		index--
-		buffer[index] = byte('0' + value%10)
-		value /= 10
-	}
-	return append(dst, buffer[index:]...)
-}
-
-func DecodeFrames(payload []byte) ([]Frame, [][2]uint64) {
+func DecodeFrames(payload []byte) []Frame {
 	if len(payload) == 0 {
-		return nil, nil
+		return nil
 	}
 	var decoder wire.Decoder
 	decoder.Reset(payload)
 	var frames []Frame
-	var ranges [][2]uint64
 	for decoder.Next() {
-		frames, ranges = AppendFrame(frames, ranges, decoder.Frame())
+		frames = AppendFrame(frames, decoder.Frame())
 	}
-	return frames, ranges
+	return frames
 }
 
-func AppendFrame(frames []Frame, ranges [][2]uint64, frame wire.Frame) ([]Frame, [][2]uint64) {
+func AppendFrame(frames []Frame, frame wire.Frame) []Frame {
 	if frames == nil {
 		frames = make([]Frame, 0, 1)
 	}
-	traced := DecodeFrame(frame)
-	if traced.RangesCount > 0 {
-		traced.RangesStart = uint16(len(ranges))
-		ranges = append(ranges, ackRangesOf(frame)...)
-	}
-	return append(frames, traced), ranges
-}
-
-func ackRangesOf(frame wire.Frame) [][2]uint64 {
-	var parsed wire.AckFrame
-	if err := wire.ParseAckBody(&parsed, frame.Body); err != nil {
-		return nil
-	}
-	ranges := make([][2]uint64, 0, parsed.Count)
-	for index := range parsed.Count {
-		span := parsed.Ranges[index]
-		ranges = append(ranges, [2]uint64{span.Start, span.End})
-	}
-	return ranges
+	return append(frames, DecodeFrame(frame))
 }
 
 func DecodeFrame(frame wire.Frame) Frame {
@@ -151,7 +65,11 @@ func DecodeFrame(frame wire.Frame) Frame {
 		var parsed wire.AckFrame
 		if err := wire.ParseAckBody(&parsed, frame.Body); err == nil {
 			traced.AckDelay = asMillis(time.Duration(parsed.Delay) * time.Microsecond)
-			traced.RangesCount = uint16(parsed.Count)
+			traced.AckedRanges = make([][2]uint64, parsed.Count)
+			for index := range parsed.Count {
+				span := parsed.Ranges[index]
+				traced.AckedRanges[index] = [2]uint64{span.Start, span.End}
+			}
 		}
 	case wire.FrameTypeStream:
 		parsed, err := wire.ParseStreamBody(frame.Body, frame.Flags&wire.FrameFlagStreamFin != 0)

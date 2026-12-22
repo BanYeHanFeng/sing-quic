@@ -52,6 +52,23 @@ type clientConn struct {
 	handshakeBy      time.Time
 	sendSegments     []segmentSpec
 	closeOnce        sync.Once
+	tracer           atomic.Pointer[tracerRef]
+}
+
+func (c *clientConn) SetTracer(tracer udpio.Tracer) {
+	if tracer == nil {
+		c.tracer.Store(nil)
+		return
+	}
+	c.tracer.Store(&tracerRef{tracer: tracer})
+}
+
+func (c *clientConn) tracerLoad() udpio.Tracer {
+	ref := c.tracer.Load()
+	if ref == nil {
+		return nil
+	}
+	return ref.tracer
 }
 
 func Dial(ctx context.Context, options ClientOptions) (net.PacketConn, error) {
@@ -92,7 +109,8 @@ func Dial(ctx context.Context, options ClientOptions) (net.PacketConn, error) {
 		pathMTU = queryPathMTU(localAddr, serverAddr, options.BindInterface, options.RoutingMark)
 	}
 	pathMTU = clampPathMTU(serverAddr, pathMTU)
-	maxPayload := segmentPayloadLimit(serverAddr, pathMTU)
+	mss := uint16(segmentMSS(serverAddr, pathMTU))
+	maxPayload := segmentPayloadLimitOf(serverAddr, pathMTU, true)
 	sourcePort, err := allocateSourcePort(options.SourcePortMin, options.SourcePortMax)
 	if err != nil {
 		return nil, err
@@ -125,7 +143,7 @@ func Dial(ctx context.Context, options ClientOptions) (net.PacketConn, error) {
 		synKey:           append([]byte(nil), options.SynKey...),
 		pathMTU:          pathMTU,
 		maxPayload:       maxPayload,
-		mss:              uint16(maxPayload),
+		mss:              mss,
 		handshakeDone:    make(chan struct{}),
 		sendSegments:     make([]segmentSpec, 0, 32),
 	}
@@ -164,12 +182,20 @@ func (c *clientConn) ensureEstablished() error {
 		c.state = clientStateHandshaking
 		c.localISN = c.initialISN()
 		c.sndNext = c.localISN + 1
-		c.window = newTCPWindow(clientStackProfile, c.localISN)
+		c.window = newTCPWindow(linuxStackProfile, c.localISN, c.mss)
 		deadline := time.Now().Add(c.handshakeTimeout)
 		if contextDeadline, loaded := c.ctx.Deadline(); loaded && contextDeadline.Before(deadline) {
 			deadline = contextDeadline
 		}
 		c.handshakeBy = deadline
+		recordState(c.tracerLoad(), "handshaking", "", traceEvent{
+			Local:      c.local.String(),
+			Remote:     c.remote.String(),
+			ISN:        c.localISN,
+			MSS:        c.mss,
+			PathMTU:    c.pathMTU,
+			MaxPayload: c.maxPayload,
+		})
 		done := c.handshakeDone
 		c.mu.Unlock()
 		go c.handshakeLoop(done, deadline)
@@ -206,7 +232,7 @@ func (c *clientConn) handshakeLoop(done chan struct{}, deadline time.Time) {
 			c.mu.Unlock()
 			return nil
 		}
-		segment := c.nextSegmentLocked(tcpFlagSYN, c.localISN, 0, nil, clientSynOptions(c.mss))
+		segment := c.nextSegmentLocked(tcpFlagSYN, c.localISN, 0, nil, clientSynOptions(c.mss, currentTimestamp()))
 		c.mu.Unlock()
 		sent, err := c.socket.sendFrames([]segmentSpec{segment})
 		if err != nil {
@@ -215,9 +241,11 @@ func (c *clientConn) handshakeLoop(done chan struct{}, deadline time.Time) {
 		if sent != 1 {
 			return E.New("faketcp: send SYN failed")
 		}
+		recordSegment(c.tracerLoad(), "faketcp:segment_sent", &segment)
 		return nil
 	}
 	if err := sendSyn(); err != nil {
+		recordSendFailure(c.tracerLoad(), "syn", err)
 		c.failHandshake(wrapSendError(err, "send SYN"))
 		return
 	}
@@ -236,6 +264,7 @@ func (c *clientConn) handshakeLoop(done chan struct{}, deadline time.Time) {
 				return
 			}
 			if err := sendSyn(); err != nil {
+				recordSendFailure(c.tracerLoad(), "syn", err)
 				c.failHandshake(wrapSendError(err, "send SYN"))
 				return
 			}
@@ -261,11 +290,15 @@ func (c *clientConn) sendControlLocked(seq, ack uint32, flags uint8, payload []b
 	segments[0] = c.nextSegmentLocked(flags, seq, ack, payload, nil)
 	sent, err := c.socket.sendFrames(segments[:])
 	if err != nil {
+		recordSendFailure(c.tracerLoad(), "control", err)
 		return err
 	}
 	if sent != 1 {
-		return E.New("faketcp: segment was not sent")
+		err = E.New("faketcp: segment was not sent")
+		recordSendFailure(c.tracerLoad(), "control", err)
+		return err
 	}
+	recordSegment(c.tracerLoad(), "faketcp:segment_sent", &segments[0])
 	return nil
 }
 
@@ -274,17 +307,25 @@ func (c *clientConn) handlePacket(packet []byte) {
 }
 
 func (c *clientConn) handleRawPacket(data []byte, owner *rawBuffer, _ uint32) bool {
+	tracer := c.tracerLoad()
 	seg, ok := parseSegment(data)
 	if !ok {
+		recordMalformed(tracer, len(data))
 		return false
 	}
 	if !sameAddrPort(seg.src, c.remote) || !sameAddrPort(seg.dst, c.local) {
+		recordDrop(tracer, &seg, "address_mismatch")
 		return false
+	}
+	if tracer != nil {
+		tracer.Record("faketcp:segment_received", eventOfSegment(&seg))
 	}
 	c.mu.Lock()
 	if seg.flags&tcpFlagRST != 0 {
-		if !c.ignoreReset.Load() {
-			c.handleResetLocked(seg)
+		if c.ignoreReset.Load() {
+			recordDrop(tracer, &seg, "reset_ignored")
+		} else {
+			c.handleResetLocked(seg, tracer)
 		}
 		c.mu.Unlock()
 		return false
@@ -292,16 +333,19 @@ func (c *clientConn) handleRawPacket(data []byte, owner *rawBuffer, _ uint32) bo
 	switch c.state {
 	case clientStateFailed, clientStateClosed:
 		c.mu.Unlock()
+		recordDrop(tracer, &seg, "closed")
 		return false
 	case clientStateInit, clientStateHandshaking:
 		if seg.flags&tcpFlagSYN == 0 || seg.flags&tcpFlagACK == 0 || seg.ack != c.localISN+1 {
 			c.mu.Unlock()
+			recordDrop(tracer, &seg, "unexpected_handshake")
 			return false
 		}
 		c.window.negotiate(parseSynOptions(seg.options))
 		c.sequence.next = seg.seq + 1
 		c.state = clientStateEstablished
 		c.endHandshakeLocked(nil)
+		recordState(tracer, "established", "", traceEvent{Local: c.local.String(), Remote: c.remote.String()})
 		if err := c.sendControlLocked(c.sndNext, c.sequence.next, tcpFlagACK, nil); err != nil {
 			c.failStateLocked(wrapSendError(err, "send ACK"))
 		}
@@ -311,10 +355,13 @@ func (c *clientConn) handleRawPacket(data []byte, owner *rawBuffer, _ uint32) bo
 		if seg.flags&tcpFlagSYN != 0 {
 			if c.window.inReceiveWindow(seg.seq, c.sequence.next) {
 				_ = c.sendControlLocked(c.sndNext, c.sequence.next, tcpFlagACK, nil)
+			} else {
+				recordDrop(tracer, &seg, "syn_out_of_window")
 			}
 			c.mu.Unlock()
 			return false
 		}
+		c.window.observeTimestamp(seg)
 		var payload []byte
 		if len(seg.payload) > 0 {
 			c.sequence.advance(seg.seq, len(seg.payload))
@@ -334,6 +381,8 @@ func (c *clientConn) handleRawPacket(data []byte, owner *rawBuffer, _ uint32) bo
 		if payload != nil {
 			if c.queue.push(receivedPacket{data: payload, owner: owner, addr: c.remoteAddr}) {
 				retained = owner != nil
+			} else {
+				recordDrop(tracer, &seg, "queue_full")
 			}
 		}
 		if fin {
@@ -345,11 +394,13 @@ func (c *clientConn) handleRawPacket(data []byte, owner *rawBuffer, _ uint32) bo
 	return false
 }
 
-func (c *clientConn) handleResetLocked(seg segment) {
+func (c *clientConn) handleResetLocked(seg segment, tracer udpio.Tracer) {
 	switch c.state {
 	case clientStateHandshaking:
 		if seg.flags&tcpFlagACK != 0 && seg.ack == c.localISN+1 {
 			c.failStateLocked(wrapClosed("connection reset"))
+		} else {
+			recordDrop(tracer, &seg, "reset_handshake_mismatch")
 		}
 	case clientStateEstablished:
 		switch c.window.checkReset(seg.seq, c.sequence.next) {
@@ -357,6 +408,8 @@ func (c *clientConn) handleResetLocked(seg segment) {
 			c.failStateLocked(wrapClosed("connection reset"))
 		case resetChallenge:
 			_ = c.sendControlLocked(c.sndNext, c.sequence.next, tcpFlagACK, nil)
+		case resetDrop:
+			recordDrop(tracer, &seg, "reset_out_of_window")
 		}
 	}
 }
@@ -378,6 +431,7 @@ func (c *clientConn) failStateLocked(err error) {
 	c.state = clientStateFailed
 	c.endHandshakeLocked(err)
 	c.queue.setError(err)
+	recordState(c.tracerLoad(), "failed", err.Error(), traceEvent{Local: c.local.String(), Remote: c.remote.String()})
 }
 
 func (c *clientConn) failHandshake(err error) {
@@ -436,11 +490,17 @@ func (c *clientConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		c.sndNext += uint32(len(p))
 		c.mu.Unlock()
 	}
+	if sent > 0 {
+		recordSegment(c.tracerLoad(), "faketcp:segment_sent", &segments[0])
+	}
 	if err != nil {
+		recordSendFailure(c.tracerLoad(), "write", err)
 		return 0, err
 	}
 	if sent != 1 {
-		return 0, E.New("faketcp: segment was not sent")
+		err = E.New("faketcp: segment was not sent")
+		recordSendFailure(c.tracerLoad(), "write", err)
+		return 0, err
 	}
 	return len(p), nil
 }
@@ -497,6 +557,7 @@ func (c *clientConn) WritePackets(packets []udpio.Packet) (int, error) {
 			sentBytes := uint32(0)
 			for index := range min(sent, len(segments)) {
 				sentBytes += uint32(len(segments[index].payload))
+				recordSegment(c.tracerLoad(), "faketcp:segment_sent", &segments[index])
 			}
 			c.mu.Lock()
 			c.sndNext += sentBytes
@@ -505,10 +566,13 @@ func (c *clientConn) WritePackets(packets []udpio.Packet) (int, error) {
 		c.sendMu.Unlock()
 		written += sent
 		if sendErr != nil {
+			recordSendFailure(c.tracerLoad(), "write", sendErr)
 			return written, sendErr
 		}
 		if sent != valid {
-			return written, E.New("faketcp: sent ", sent, " of ", valid, " segments")
+			sendErr = E.New("faketcp: sent ", sent, " of ", valid, " segments")
+			recordSendFailure(c.tracerLoad(), "write", sendErr)
+			return written, sendErr
 		}
 		if sizeErr != nil {
 			return written, sizeErr
@@ -538,10 +602,15 @@ func (c *clientConn) Close() error {
 		}
 		c.state = clientStateClosed
 		c.endHandshakeLocked(net.ErrClosed)
+		recordState(c.tracerLoad(), "closed", "", traceEvent{Local: c.local.String(), Remote: c.remote.String()})
 		c.mu.Unlock()
 		if established {
 			c.sendMu.Lock()
-			_, _ = c.socket.sendFrames([]segmentSpec{fin})
+			if _, sendErr := c.socket.sendFrames([]segmentSpec{fin}); sendErr == nil {
+				recordSegment(c.tracerLoad(), "faketcp:segment_sent", &fin)
+			} else {
+				recordSendFailure(c.tracerLoad(), "fin", sendErr)
+			}
 			c.sendMu.Unlock()
 		}
 		c.queue.setError(net.ErrClosed)

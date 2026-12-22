@@ -775,6 +775,7 @@ func (s *Stream) Close() error {
 	s.endLocked(net.ErrClosed)
 	s.maybeDoneLocked()
 	s.mu.Unlock()
+	s.conn.traceStream("stream:reset", s.id, "local")
 	s.conn.kickStreams()
 	return nil
 }

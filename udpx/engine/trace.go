@@ -18,9 +18,9 @@ func traceMillis(duration time.Duration) float64 {
 	return float64(duration) / float64(time.Millisecond)
 }
 
-func (c *Conn) traceFrames(payload []byte) ([]trace.Frame, [][2]uint64) {
+func (c *Conn) traceFrames(payload []byte) []trace.Frame {
 	if c.tracer == nil {
-		return nil, nil
+		return nil
 	}
 	return trace.DecodeFrames(payload)
 }
@@ -62,11 +62,11 @@ func (c *Conn) traceConnectionClosed(cause error) {
 	})
 }
 
-func (c *Conn) tracePacketSent(packetNumber uint64, size int, frames []trace.Frame, ranges [][2]uint64) {
+func (c *Conn) tracePacketSent(packetNumber uint64, size int, frames []trace.Frame) {
 	if c.tracer == nil {
 		return
 	}
-	c.tracer.Record("transport:packet_sent", trace.Packet{PacketNumber: packetNumber, Length: size, Frames: frames, AckRanges: ranges})
+	c.tracer.Record("transport:packet_sent", trace.Packet{PacketNumber: packetNumber, Length: size, Frames: frames})
 }
 
 func (c *Conn) tracePacketDropped(packetNumber uint64, size int, trigger string) {
@@ -91,7 +91,6 @@ func (c *Conn) traceWriteResult(metas []sentMeta, written int, cause error) {
 				PacketNumber: meta.packetNumber,
 				Length:       meta.size,
 				Frames:       meta.trace,
-				AckRanges:    meta.traceRanges,
 			})
 			continue
 		}
@@ -215,4 +214,11 @@ func (c *Conn) traceDatagramRefragmented(messageID uint32) {
 		return
 	}
 	c.tracer.Record("datagram:refragmented", trace.DatagramRefragmented{MessageID: messageID})
+}
+
+func (c *Conn) traceStream(name string, streamID uint64, reason string) {
+	if c.tracer == nil {
+		return
+	}
+	c.tracer.Record(name, trace.StreamEvent{StreamID: streamID, Reason: reason})
 }

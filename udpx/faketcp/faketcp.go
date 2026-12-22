@@ -84,23 +84,31 @@ func resolveHandshakeTimeout(configured time.Duration) time.Duration {
 }
 
 func clampPathMTU(addr netip.Addr, pathMTU int) int {
-	minMTU := 576
-	if !addr.Unmap().Is4() {
-		minMTU = 1280
-	}
-	if pathMTU < minMTU || pathMTU > udpio.StandardPathMTU {
-		return udpio.StandardPathMTU
-	}
-	return pathMTU
+	return udpio.ClampPathMTUForAddr(addr, pathMTU)
 }
 
-func segmentPayloadLimit(addr netip.Addr, pathMTU int) int {
+func segmentMSS(addr netip.Addr, pathMTU int) int {
 	pathMTU = clampPathMTU(addr, pathMTU)
 	headerLen := ipv4HeaderLen
 	if !addr.Unmap().Is4() {
 		headerLen = ipv6HeaderLen
 	}
-	limit := pathMTU - headerLen - tcpHeaderLen
+	mss := pathMTU - headerLen - tcpHeaderLen
+	if mss < 0 {
+		return 0
+	}
+	return mss
+}
+
+func segmentPayloadLimit(addr netip.Addr, pathMTU int) int {
+	return segmentPayloadLimitOf(addr, pathMTU, true)
+}
+
+func segmentPayloadLimitOf(addr netip.Addr, pathMTU int, timestamp bool) int {
+	limit := segmentMSS(addr, pathMTU)
+	if timestamp {
+		limit -= tcpTimestampOptionLen
+	}
 	if limit < 0 {
 		return 0
 	}

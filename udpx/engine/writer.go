@@ -15,7 +15,6 @@ type sentMeta struct {
 	controls     [][]byte
 	datagrams    int
 	trace        []trace.Frame
-	traceRanges  [][2]uint64
 }
 
 type writeBatch struct {

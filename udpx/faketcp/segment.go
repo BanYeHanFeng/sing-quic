@@ -16,6 +16,7 @@ const (
 	tcpOptionMSS                 = 2
 	tcpOptionWindowScale         = 3
 	tcpOptionSACKPermitted       = 4
+	tcpOptionTimestamp           = 8
 	ipv4MinimumLen               = 20
 	ipv6MinimumLen               = 40
 	tcpMinimumLen                = 20
@@ -27,24 +28,34 @@ const (
 	ipv6TrafficClass             = 0
 )
 
+type segmentTimestamp struct {
+	enabled bool
+	value   uint32
+	echo    uint32
+}
+
 type segmentHeader struct {
-	ttl     uint8
-	ipID    uint16
-	window  uint16
-	options []byte
+	ttl       uint8
+	ipID      uint16
+	window    uint16
+	options   []byte
+	timestamp segmentTimestamp
 }
 
 type segment struct {
-	src     netip.AddrPort
-	dst     netip.AddrPort
-	seq     uint32
-	ack     uint32
-	flags   uint8
-	window  uint16
-	ttl     uint8
-	ipID    uint16
-	options []byte
-	payload []byte
+	src       netip.AddrPort
+	dst       netip.AddrPort
+	seq       uint32
+	ack       uint32
+	flags     uint8
+	window    uint16
+	ttl       uint8
+	ipID      uint16
+	options   []byte
+	tsPresent bool
+	tsVal     uint32
+	tsEcho    uint32
+	payload   []byte
 }
 
 func checksumAdd(sum uint32, data []byte) uint32 {
@@ -136,7 +147,11 @@ func buildSegmentHeader(
 	if !srcAddr.Is4() {
 		ipHeaderLen = ipv6HeaderLen
 	}
-	tcpHeaderWithOptions := tcpHeaderLen + len(spec.options)
+	optionLen := len(spec.options)
+	if spec.timestamp.enabled {
+		optionLen += tcpTimestampOptionLen
+	}
+	tcpHeaderWithOptions := tcpHeaderLen + optionLen
 	headerLen := ipHeaderLen + tcpHeaderWithOptions
 	if len(header) < headerLen {
 		return nil, false
@@ -177,6 +192,15 @@ func buildSegmentHeader(
 	binary.BigEndian.PutUint16(tcp[16:18], 0)
 	binary.BigEndian.PutUint16(tcp[18:20], 0)
 	copy(tcp[tcpHeaderLen:], spec.options)
+	if spec.timestamp.enabled {
+		timestamp := tcp[tcpHeaderLen+len(spec.options):]
+		timestamp[0] = tcpOptionNOP
+		timestamp[1] = tcpOptionNOP
+		timestamp[2] = tcpOptionTimestamp
+		timestamp[3] = 10
+		binary.BigEndian.PutUint32(timestamp[4:8], spec.timestamp.value)
+		binary.BigEndian.PutUint32(timestamp[8:12], spec.timestamp.echo)
+	}
 	sum := pseudoHeaderSum(srcAddr, dstAddr, tcpLen)
 	sum = checksumAdd(sum, tcp)
 	sum = checksumAdd(sum, payload)
@@ -242,17 +266,22 @@ func parseTCP(tcp []byte, srcAddr, dstAddr netip.Addr, ttl uint8, ipID uint16) (
 	if dataOffset < tcpMinimumLen || dataOffset > len(tcp) {
 		return segment{}, false
 	}
+	options := tcp[tcpMinimumLen:dataOffset]
+	tsVal, tsEcho, tsPresent := parseTimestampOption(options)
 	return segment{
-		src:     netip.AddrPortFrom(srcAddr, srcPort),
-		dst:     netip.AddrPortFrom(dstAddr, dstPort),
-		seq:     binary.BigEndian.Uint32(tcp[4:8]),
-		ack:     binary.BigEndian.Uint32(tcp[8:12]),
-		flags:   tcp[13],
-		window:  binary.BigEndian.Uint16(tcp[14:16]),
-		ttl:     ttl,
-		ipID:    ipID,
-		options: tcp[tcpMinimumLen:dataOffset],
-		payload: tcp[dataOffset:],
+		src:       netip.AddrPortFrom(srcAddr, srcPort),
+		dst:       netip.AddrPortFrom(dstAddr, dstPort),
+		seq:       binary.BigEndian.Uint32(tcp[4:8]),
+		ack:       binary.BigEndian.Uint32(tcp[8:12]),
+		flags:     tcp[13],
+		window:    binary.BigEndian.Uint16(tcp[14:16]),
+		ttl:       ttl,
+		ipID:      ipID,
+		options:   options,
+		tsPresent: tsPresent,
+		tsVal:     tsVal,
+		tsEcho:    tsEcho,
+		payload:   tcp[dataOffset:],
 	}, true
 }
 

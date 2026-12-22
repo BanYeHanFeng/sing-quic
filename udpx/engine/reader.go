@@ -4,6 +4,7 @@ import (
 	"net"
 	"time"
 
+	"github.com/sagernet/sing-quic/udpx/internal/trace"
 	"github.com/sagernet/sing-quic/udpx/wire"
 )
 
@@ -127,6 +128,13 @@ func (c *Conn) enqueueInbound(packet inboundPacket) {
 		c.releaseRecvBuffer(packet.buffer)
 		releaseInboundBatch(batch)
 		c.statsQueueDropped.Add(1)
+		if c.tracer != nil {
+			source := ""
+			if packet.source != nil {
+				source = packet.source.String()
+			}
+			c.tracer.Record("transport:packet_dropped", trace.PacketDropped{Source: source, Length: len(packet.raw), Trigger: "queue_full"})
+		}
 	}
 }
 

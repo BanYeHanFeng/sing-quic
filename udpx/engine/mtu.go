@@ -418,7 +418,7 @@ func (c *Conn) packMTUProbe(b *packetBuilder, now time.Time) {
 		c.logDebug("build mtu probe: ", err)
 		return
 	}
-	meta.trace, meta.traceRanges = c.traceFrames(payload)
+	meta.trace = c.traceFrames(payload)
 	meta.ackEliciting = true
 	c.sendPN++
 	c.statsPingsSent.Add(1)

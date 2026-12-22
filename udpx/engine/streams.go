@@ -70,6 +70,7 @@ func (c *Conn) allocateStream(now time.Time) *Stream {
 	c.streams[id] = stream
 	c.activeStreams++
 	c.statsStreamsOpened.Add(1)
+	c.traceStream("stream:opened", id, "")
 	return stream
 }
 
@@ -204,6 +205,7 @@ func (c *Conn) lookupOrOpenPeerStream(id uint64) (*Stream, error) {
 	c.streams[id] = stream
 	c.activeStreams++
 	c.statsStreamsAccepted.Add(1)
+	c.traceStream("stream:accepted", id, "")
 	if c.handler != nil {
 		go c.handler.OnStream(c, stream)
 	}
@@ -261,6 +263,7 @@ func (c *Conn) handleResetStreamFrame(frame *wire.ResetStreamFrame, now time.Tim
 			}
 		}
 		c.statsStreamsReset.Add(1)
+		c.traceStream("stream:reset", frame.StreamID, "peer")
 		return nil
 	}
 	if frame.StreamID&1 == c.localStreamBit() {
@@ -359,6 +362,7 @@ func (c *Conn) maybeRemoveStream(stream *Stream) {
 	delete(c.streams, stream.id)
 	c.activeStreams--
 	c.statsStreamsClosed.Add(1)
+	c.traceStream("stream:closed", stream.id, "")
 	if stream.id&1 == c.peerStreamBit() {
 		c.grantStreamCredit()
 	}
@@ -498,7 +502,7 @@ func (b *packetBuilder) sealCurrent() bool {
 		b.c.logDebug("build packet: ", err)
 		return false
 	}
-	meta.trace, meta.traceRanges = b.c.traceFrames(b.payload)
+	meta.trace = b.c.traceFrames(b.payload)
 	meta.ack = b.ack
 	meta.ackEliciting = b.ackEliciting
 	meta.datagrams = b.datagrams

@@ -31,7 +31,7 @@ func TestDecodeFrames(t *testing.T) {
 	payload = wire.AppendConnectionClose(payload, wire.ConnectionCloseFrame{ErrorCode: 2, Reason: "boom"})
 	payload = append(payload, 12, 3, 1, 2, 3)
 
-	frames, ranges := DecodeFrames(payload)
+	frames := DecodeFrames(payload)
 	if len(frames) != 11 {
 		t.Fatalf("decoded %d frames: %+v", len(frames), frames)
 	}
@@ -49,11 +49,11 @@ func TestDecodeFrames(t *testing.T) {
 		frames[3].Index != 1 || frames[3].Total != 3 || frames[3].Length != 3 {
 		t.Fatalf("datagram frame: %+v", frames[3])
 	}
-	if frames[4].FrameType != "ack" || frames[4].AckDelay != 2 || frames[4].RangesCount != 2 || frames[4].RangesStart != 0 {
+	if frames[4].FrameType != "ack" || frames[4].AckDelay != 2 || len(frames[4].AckedRanges) != 2 {
 		t.Fatalf("ack frame: %+v", frames[4])
 	}
-	if len(ranges) != 2 || ranges[0] != [2]uint64{9, 10} || ranges[1] != [2]uint64{5, 6} {
-		t.Fatalf("ack ranges: %v", ranges)
+	if frames[4].AckedRanges[0] != [2]uint64{9, 10} || frames[4].AckedRanges[1] != [2]uint64{5, 6} {
+		t.Fatalf("ack ranges: %v", frames[4].AckedRanges)
 	}
 	if frames[5].FrameType != "max_data" || frames[5].Maximum != 1024 {
 		t.Fatalf("max data frame: %+v", frames[5])
@@ -76,9 +76,9 @@ func TestDecodeFrames(t *testing.T) {
 }
 
 func TestDecodeFramesEmpty(t *testing.T) {
-	frames, ranges := DecodeFrames(nil)
-	if frames != nil || ranges != nil {
-		t.Fatalf("decoded %v %v from an empty payload", frames, ranges)
+	frames := DecodeFrames(nil)
+	if frames != nil {
+		t.Fatalf("decoded %v from an empty payload", frames)
 	}
 }
 
@@ -93,24 +93,23 @@ func TestAppendFrameMatchesDecodeFrames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	decoded, decodedRanges := DecodeFrames(payload)
+	decoded := DecodeFrames(payload)
 	var decoder wire.Decoder
 	decoder.Reset(payload)
 	var frames []Frame
-	var ranges [][2]uint64
 	for decoder.Next() {
-		frames, ranges = AppendFrame(frames, ranges, decoder.Frame())
+		frames = AppendFrame(frames, decoder.Frame())
 	}
-	if len(frames) != len(decoded) || len(ranges) != len(decodedRanges) {
-		t.Fatalf("AppendFrame decoded %v/%v, DecodeFrames %v/%v", frames, ranges, decoded, decodedRanges)
+	if len(frames) != len(decoded) {
+		t.Fatalf("AppendFrame decoded %v, DecodeFrames %v", frames, decoded)
 	}
 	for index := range frames {
 		if frames[index].FrameType != decoded[index].FrameType || frames[index].StreamID != decoded[index].StreamID ||
-			frames[index].RangesStart != decoded[index].RangesStart || frames[index].RangesCount != decoded[index].RangesCount {
+			len(frames[index].AckedRanges) != len(decoded[index].AckedRanges) {
 			t.Fatalf("frame %d differs: %+v vs %+v", index, frames[index], decoded[index])
 		}
 	}
-	if ranges[0] != decodedRanges[0] {
-		t.Fatalf("ranges differ: %v vs %v", ranges, decodedRanges)
+	if frames[1].AckedRanges[0] != decoded[1].AckedRanges[0] {
+		t.Fatalf("ranges differ: %v vs %v", frames[1].AckedRanges, decoded[1].AckedRanges)
 	}
 }

@@ -69,6 +69,61 @@ type Listener struct {
 	synRates      map[netip.Addr]*synBucket
 	closeOnce     sync.Once
 	closeCh       chan struct{}
+	tracers       map[streamKey]udpio.Tracer
+	listenerTrace atomic.Pointer[tracerRef]
+	traceStarted  bool
+}
+
+func (l *Listener) SetListenerTracer(tracer udpio.Tracer) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if tracer == nil {
+		l.listenerTrace.Store(nil)
+		return
+	}
+	l.listenerTrace.Store(&tracerRef{tracer: tracer})
+	if !l.traceStarted {
+		l.traceStarted = true
+		address := ""
+		if l.localAddr != nil {
+			address = l.localAddr.String()
+		}
+		tracer.Record("faketcp:listener_started", traceEvent{
+			Address: address,
+			Port:    l.port,
+			PathMTU: l.pathMTU,
+		})
+	}
+}
+
+func (l *Listener) SetRemoteTracer(remote net.Addr, tracer udpio.Tracer) {
+	addrPort, loaded := AddrPortFromUDPAddr(remote)
+	if !loaded {
+		return
+	}
+	key := streamKey{addr: addrPort.Addr().Unmap().WithZone(""), port: addrPort.Port()}
+	l.mu.Lock()
+	if tracer == nil {
+		delete(l.tracers, key)
+	} else {
+		l.tracers[key] = tracer
+	}
+	l.mu.Unlock()
+}
+
+func (l *Listener) listenerTracer() udpio.Tracer {
+	ref := l.listenerTrace.Load()
+	if ref == nil {
+		return nil
+	}
+	return ref.tracer
+}
+
+func (l *Listener) tracerForLocked(key streamKey) udpio.Tracer {
+	if tracer, loaded := l.tracers[key]; loaded && tracer != nil {
+		return tracer
+	}
+	return l.listenerTracer()
 }
 
 func Listen(options ListenOptions) (net.PacketConn, error) {
@@ -107,6 +162,7 @@ func Listen(options ListenOptions) (net.PacketConn, error) {
 		halfOpen:      make(map[streamKey]*serverStream),
 		synRates:      make(map[netip.Addr]*synBucket),
 		closeCh:       make(chan struct{}),
+		tracers:       make(map[streamKey]udpio.Tracer),
 	}
 	var firstErr error
 	for _, ipv6 := range families {
@@ -187,6 +243,16 @@ func (l *Listener) MaxPayload(remote net.Addr) int {
 	if !loaded {
 		return maxSegmentPayloadFor(netip.IPv4Unspecified())
 	}
+	key := streamKey{addr: addrPort.Addr().Unmap().WithZone(""), port: addrPort.Port()}
+	l.mu.Lock()
+	stream, found := l.streams[key]
+	if !found {
+		stream, found = l.halfOpen[key]
+	}
+	l.mu.Unlock()
+	if found && stream.maxPayload > 0 {
+		return stream.maxPayload
+	}
 	return segmentPayloadLimit(addrPort.Addr(), l.pathMTUFor(addrPort.Addr()))
 }
 
@@ -209,6 +275,8 @@ func (l *Listener) sweep(now time.Time) {
 		if now.Sub(stream.createdAt) >= streamHandshakeTimeout {
 			stream.closed = true
 			delete(l.halfOpen, key)
+			recordStreamEvent(l.tracerForLocked(key), "faketcp:stream_closed", stream, "half_open", "handshake_timeout")
+			delete(l.tracers, key)
 		}
 	}
 	for key, stream := range l.streams {
@@ -216,6 +284,7 @@ func (l *Listener) sweep(now time.Time) {
 			stream.closed = true
 			l.sendFinLocked(stream)
 			delete(l.streams, key)
+			recordStreamEvent(l.tracerForLocked(key), "faketcp:stream_closed", stream, "established", "idle_timeout")
 		}
 	}
 	for addr, bucket := range l.synRates {
@@ -250,9 +319,11 @@ func (l *Listener) allowSynLocked(addr netip.Addr, now time.Time) bool {
 func (l *Listener) handleRawPacket(data []byte, owner *rawBuffer, arrivalIndex uint32, now time.Time) bool {
 	seg, ok := parseSegment(data)
 	if !ok {
+		recordMalformed(l.listenerTracer(), len(data))
 		return false
 	}
 	if seg.dst.Port() != l.port {
+		recordDrop(l.listenerTracer(), &seg, "wrong_port")
 		return false
 	}
 	if arrivalIndex != 0 && seg.src.Addr().IsLinkLocalUnicast() {
@@ -269,34 +340,45 @@ func (l *Listener) handleRawPacket(data []byte, owner *rawBuffer, arrivalIndex u
 
 func (l *Listener) handleSegmentLocked(seg segment, owner *rawBuffer, now time.Time) bool {
 	if l.closed {
+		recordDrop(l.listenerTracer(), &seg, "closed")
 		return false
 	}
 	key := streamKey{addr: seg.src.Addr().Unmap().WithZone(""), port: seg.src.Port()}
+	tracer := l.tracerForLocked(key)
+	if tracer != nil {
+		tracer.Record("faketcp:segment_received", eventOfSegment(&seg))
+	}
 	if seg.flags&tcpFlagSYN != 0 && seg.flags&tcpFlagACK == 0 {
-		l.handleSynLocked(key, seg, now)
+		l.handleSynLocked(key, seg, now, tracer)
 		return false
 	}
 	stream, loaded := l.streams[key]
 	if !loaded {
 		stream, loaded = l.halfOpen[key]
 		if !loaded {
+			recordDrop(tracer, &seg, "unknown_stream")
 			return false
 		}
 	}
 	if seg.flags&tcpFlagRST != 0 {
-		if !l.ignoreReset.Load() {
-			l.handleResetLocked(key, stream, seg)
+		if l.ignoreReset.Load() {
+			recordDrop(tracer, &seg, "reset_ignored")
+		} else {
+			l.handleResetLocked(key, stream, seg, tracer)
 		}
 		return false
 	}
 	stream.lastSeen = now
+	stream.window.observeTimestamp(seg)
 	if !stream.established {
 		if seg.flags&tcpFlagACK == 0 || seg.ack != stream.localISN+1 {
+			recordDrop(tracer, &seg, "handshake_ack_mismatch")
 			return false
 		}
 		delete(l.halfOpen, key)
 		l.streams[key] = stream
 		stream.established = true
+		recordStreamEvent(tracer, "faketcp:stream_established", stream, "established", "")
 	}
 	retained := false
 	if len(seg.payload) > 0 {
@@ -308,6 +390,8 @@ func (l *Listener) handleSegmentLocked(seg segment, owner *rawBuffer, now time.T
 		}
 		if l.queue.push(receivedPacket{data: payload, owner: owner, addr: stream.remoteAddr}) {
 			retained = owner != nil
+		} else {
+			recordDrop(tracer, &seg, "queue_full")
 		}
 	}
 	if seg.flags&tcpFlagFIN != 0 {
@@ -315,18 +399,21 @@ func (l *Listener) handleSegmentLocked(seg segment, owner *rawBuffer, now time.T
 		stream.closed = true
 		delete(l.streams, key)
 		delete(l.halfOpen, key)
+		recordStreamEvent(tracer, "faketcp:stream_closed", stream, "established", "fin")
 	}
 	return retained
 }
 
-func (l *Listener) handleResetLocked(key streamKey, stream *serverStream, seg segment) {
+func (l *Listener) handleResetLocked(key streamKey, stream *serverStream, seg segment, tracer udpio.Tracer) {
 	if !stream.established {
 		if seg.seq != stream.sequence.next {
+			recordDrop(tracer, &seg, "reset_handshake_mismatch")
 			return
 		}
 		stream.closed = true
 		delete(l.streams, key)
 		delete(l.halfOpen, key)
+		recordStreamEvent(tracer, "faketcp:stream_closed", stream, "half_open", "reset")
 		return
 	}
 	switch stream.window.checkReset(seg.seq, stream.sequence.next) {
@@ -334,12 +421,15 @@ func (l *Listener) handleResetLocked(key streamKey, stream *serverStream, seg se
 		stream.closed = true
 		delete(l.streams, key)
 		delete(l.halfOpen, key)
+		recordStreamEvent(tracer, "faketcp:stream_closed", stream, "established", "reset")
 	case resetChallenge:
 		l.sendChallengeAckLocked(stream)
+	case resetDrop:
+		recordDrop(tracer, &seg, "reset_out_of_window")
 	}
 }
 
-func (l *Listener) handleSynLocked(key streamKey, seg segment, now time.Time) {
+func (l *Listener) handleSynLocked(key streamKey, seg segment, now time.Time, tracer udpio.Tracer) {
 	stream, loaded := l.streams[key]
 	if !loaded {
 		stream, loaded = l.halfOpen[key]
@@ -348,37 +438,50 @@ func (l *Listener) handleSynLocked(key streamKey, seg segment, now time.Time) {
 		if stream.established {
 			if stream.window.inReceiveWindow(seg.seq, stream.sequence.next) {
 				l.sendChallengeAckLocked(stream)
+			} else {
+				recordDrop(tracer, &seg, "syn_out_of_window")
 			}
 			return
 		}
 		if seg.seq+1 == stream.peerISN {
 			stream.lastSeen = now
 			l.sendSynAckLocked(stream)
+		} else {
+			recordDrop(tracer, &seg, "syn_isn_mismatch")
 		}
 		return
 	}
 	if l.admit != nil && !l.admit(seg.seq, seg.src) {
+		recordDrop(tracer, &seg, "syn_not_admitted")
 		return
 	}
 	if !l.allowSynLocked(seg.src.Addr().Unmap().WithZone(""), now) {
+		recordDrop(tracer, &seg, "syn_rate_limited")
 		return
 	}
-	if len(l.halfOpen) >= maxHalfOpenStreams || len(l.halfOpen)+len(l.streams) >= maxConcurrentStreams {
+	if len(l.halfOpen) >= maxHalfOpenStreams {
+		recordDrop(tracer, &seg, "half_open_limit")
+		return
+	}
+	if len(l.halfOpen)+len(l.streams) >= maxConcurrentStreams {
+		recordDrop(tracer, &seg, "stream_limit")
 		return
 	}
 	remote := netip.AddrPortFrom(seg.src.Addr().Unmap(), seg.src.Port())
 	offer := parseSynOptions(seg.options)
 	localISN := randomUint32()
-	window := newTCPWindow(serverStackProfile, localISN)
+	pathMTU := l.pathMTUFor(remote.Addr())
+	mss := uint16(segmentMSS(remote.Addr(), pathMTU))
+	window := newTCPWindow(linuxStackProfile, localISN, mss)
 	window.negotiate(offer)
-	maxPayload := segmentPayloadLimit(remote.Addr(), l.pathMTUFor(remote.Addr()))
+	maxPayload := segmentPayloadLimitOf(remote.Addr(), pathMTU, offer.ts)
 	stream = &serverStream{
 		key:        key,
 		remote:     remote,
 		remoteAddr: HostUDPAddr(remote),
 		localIP:    seg.dst.Addr().Unmap().WithZone(""),
 		maxPayload: maxPayload,
-		mss:        uint16(maxPayload),
+		mss:        mss,
 		offer:      offer,
 		localISN:   localISN,
 		peerISN:    seg.seq + 1,
@@ -389,6 +492,7 @@ func (l *Listener) handleSynLocked(key streamKey, seg segment, now time.Time) {
 	stream.sndNext = stream.localISN + 1
 	stream.sequence.next = seg.seq + 1
 	l.halfOpen[key] = stream
+	recordStreamEvent(tracer, "faketcp:stream_created", stream, "half_open", "")
 	l.sendSynAckLocked(stream)
 }
 
@@ -416,11 +520,15 @@ func (l *Listener) sendSegmentLocked(stream *serverStream, seq, ack uint32, flag
 	}
 	sent, err := socket.sendFrames(segments[:])
 	if err != nil {
+		recordSendFailure(l.tracerForLocked(stream.key), "control", err)
 		return err
 	}
 	if sent != 1 {
-		return E.New("faketcp: segment was not sent")
+		err = E.New("faketcp: segment was not sent")
+		recordSendFailure(l.tracerForLocked(stream.key), "control", err)
+		return err
 	}
+	recordSegment(l.tracerForLocked(stream.key), "faketcp:segment_sent", &segments[0])
 	return nil
 }
 
@@ -429,11 +537,12 @@ func (l *Listener) sendFinLocked(stream *serverStream) {
 }
 
 func (l *Listener) sendSynAckLocked(stream *serverStream) {
-	err := l.sendSegmentLocked(stream, stream.localISN, stream.peerISN, tcpFlagSYN|tcpFlagACK, serverSynOptions(stream.mss, stream.offer), nil)
+	err := l.sendSegmentLocked(stream, stream.localISN, stream.peerISN, tcpFlagSYN|tcpFlagACK, serverSynOptions(stream.mss, stream.offer, currentTimestamp()), nil)
 	if err != nil {
 		l.logger.Debug("faketcp: send SYN-ACK to ", stream.remote, ": ", err)
 		stream.closed = true
 		delete(l.halfOpen, stream.key)
+		recordStreamEvent(l.tracerForLocked(stream.key), "faketcp:stream_closed", stream, "half_open", "send_syn_ack_failed")
 	}
 }
 
@@ -525,6 +634,7 @@ func (l *Listener) writeBatch(remote netip.AddrPort, packets []udpio.Packet) (in
 		l.mu.Unlock()
 		return 0, E.Cause(udpio.ErrStreamClosed, "faketcp: stream closed for ", remote)
 	}
+	tracer := l.tracerForLocked(key)
 	segments := stream.sendSegments[:0]
 	src := netip.AddrPortFrom(stream.localIP, l.port)
 	nextSeq := stream.sndNext
@@ -554,6 +664,7 @@ func (l *Listener) writeBatch(remote netip.AddrPort, packets []udpio.Packet) (in
 		sentBytes := uint32(0)
 		for index := range min(sent, len(segments)) {
 			sentBytes += uint32(len(segments[index].payload))
+			recordSegment(tracer, "faketcp:segment_sent", &segments[index])
 		}
 		l.mu.Lock()
 		if !l.closed {
@@ -562,10 +673,13 @@ func (l *Listener) writeBatch(remote netip.AddrPort, packets []udpio.Packet) (in
 		l.mu.Unlock()
 	}
 	if err != nil {
+		recordSendFailure(tracer, "write", err)
 		return sent, err
 	}
 	if sent != valid {
-		return sent, E.New("faketcp: sent ", sent, " of ", valid, " segments")
+		err = E.New("faketcp: sent ", sent, " of ", valid, " segments")
+		recordSendFailure(tracer, "write", err)
+		return sent, err
 	}
 	if sizeErr != nil {
 		return sent, sizeErr
@@ -593,6 +707,14 @@ func (l *Listener) Close() error {
 		}
 		l.streams = make(map[streamKey]*serverStream)
 		l.halfOpen = make(map[streamKey]*serverStream)
+		l.tracers = make(map[streamKey]udpio.Tracer)
+		address := ""
+		if l.localAddr != nil {
+			address = l.localAddr.String()
+		}
+		if tracer := l.listenerTracer(); tracer != nil {
+			tracer.Record("faketcp:listener_closed", traceEvent{Address: address, Port: l.port})
+		}
 		l.mu.Unlock()
 		close(l.closeCh)
 		l.queue.setError(net.ErrClosed)

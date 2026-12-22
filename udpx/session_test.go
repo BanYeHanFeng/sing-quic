@@ -20,8 +20,6 @@ import (
 	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
-
-	"github.com/klauspost/compress/zstd"
 )
 
 type testHandler struct {
@@ -656,24 +654,29 @@ func waitChannelActions(t *testing.T, dir string, ready func(actions map[string]
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		actions := make(map[string]int)
-		matches, err := filepath.Glob(filepath.Join(dir, "*.sqlog.zst"))
+		matches, err := filepath.Glob(filepath.Join(dir, "*.udpxlog"))
 		if err != nil {
 			t.Fatal(err)
 		}
 		for _, match := range matches {
-			content, err := readCompressedTrace(t, match)
+			content, err := os.ReadFile(match)
 			if err != nil {
 				continue
 			}
-			for _, chunk := range strings.Split(string(content), "\x1e") {
-				var record struct {
-					Name string       `json:"name"`
-					Data channelEvent `json:"data"`
-				}
-				if json.Unmarshal([]byte(chunk), &record) != nil || record.Name != "udpx:channel" {
+			for _, line := range strings.Split(string(content), "\n") {
+				line = strings.TrimSpace(line)
+				if line == "" {
 					continue
 				}
-				actions[record.Data.Action]++
+				var record struct {
+					Event   string `json:"event"`
+					Channel uint32 `json:"channel"`
+					Action  string `json:"action"`
+				}
+				if json.Unmarshal([]byte(line), &record) != nil || record.Event != "udpx:channel" {
+					continue
+				}
+				actions[record.Action]++
 			}
 		}
 		if ready(actions) {
@@ -684,20 +687,6 @@ func waitChannelActions(t *testing.T, dir string, ready func(actions map[string]
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-}
-
-func readCompressedTrace(t *testing.T, path string) ([]byte, error) {
-	t.Helper()
-	compressed, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	decoder, err := zstd.NewReader(bytes.NewReader(compressed))
-	if err != nil {
-		return nil, err
-	}
-	defer decoder.Close()
-	return io.ReadAll(decoder)
 }
 
 func TestUpdateUsers(t *testing.T) {

@@ -9,8 +9,9 @@ import (
 )
 
 const (
-	synTokenMinute = 60
-	synTokenSkew   = 2
+	synTokenMinute   = 60
+	synTokenSkew     = 2
+	SynTokenLifetime = (2*synTokenSkew + 1) * time.Minute
 )
 
 func NewSynToken(key []byte, now time.Time, nonce uint16) uint32 {

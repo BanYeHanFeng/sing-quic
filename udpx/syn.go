@@ -11,9 +11,8 @@ import (
 )
 
 const (
-	synTokenSkewMinutes = 2
-	synTokenRetention   = (2*synTokenSkewMinutes + 1) * time.Minute
-	synGateCapacity     = 65536
+	synTokenRetention = faketcp.SynTokenLifetime
+	synGateCapacity   = 65536
 )
 
 type synUse struct {

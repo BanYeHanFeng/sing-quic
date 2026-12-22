@@ -84,21 +84,22 @@ func pickFreePortFor(t *testing.T, network, address string) uint16 {
 }
 
 func testServerSynHeader() segmentHeader {
-	offer := parseSynOptions(clientSynOptions(1460))
+	offer := parseSynOptions(clientSynOptions(1460, 1))
 	return segmentHeader{
-		ttl:     serverTTL,
-		window:  synWindow,
-		options: serverSynOptions(1460, offer),
+		ttl:     linuxTTL,
+		window:  synWindowField(1460, true, offer.ts),
+		options: serverSynOptions(1460, offer, 2),
+		ipID:    0,
 	}
 }
 
 func testServerHeader(flags uint8, ipID uint16) segmentHeader {
-	window := uint16(serverWindow >> serverWindowScale)
+	window := uint16(linuxWindow >> linuxWindowScale)
 	if flags&tcpFlagSYN != 0 {
-		window = synWindow
+		window = synWindowField(1460, true, true)
 	}
 	return segmentHeader{
-		ttl:    serverTTL,
+		ttl:    linuxTTL,
 		ipID:   ipID,
 		window: window,
 	}
@@ -369,7 +370,7 @@ func TestClientOutOfOrderDelivery(t *testing.T) {
 	conn.state = clientStateHandshaking
 	conn.localISN = 1000
 	conn.sndNext = 1001
-	conn.window = newTCPWindow(clientStackProfile, conn.localISN)
+	conn.window = newTCPWindow(linuxStackProfile, conn.localISN, 1460)
 	conn.mu.Unlock()
 	synAck := buildSegment(serverAddr, conn.local, 5000, 1001, tcpFlagSYN|tcpFlagACK, testServerSynHeader(), nil)
 	conn.handlePacket(synAck)
@@ -416,7 +417,7 @@ func TestClientResetFailsPath(t *testing.T) {
 	conn.state = clientStateHandshaking
 	conn.localISN = 2000
 	conn.sndNext = 2001
-	conn.window = newTCPWindow(clientStackProfile, conn.localISN)
+	conn.window = newTCPWindow(linuxStackProfile, conn.localISN, 1460)
 	conn.mu.Unlock()
 	conn.handlePacket(buildSegment(serverAddr, conn.local, 6000, 2001, tcpFlagSYN|tcpFlagACK, testServerSynHeader(), nil))
 	conn.handlePacket(buildSegment(serverAddr, conn.local, 6001, 2001, tcpFlagRST|tcpFlagACK, testServerHeader(tcpFlagRST|tcpFlagACK, 1), nil))
@@ -952,7 +953,7 @@ func TestClientSequenceDoesNotAdvanceOnSendFailure(t *testing.T) {
 	conn.state = clientStateHandshaking
 	conn.localISN = 1000
 	conn.sndNext = 1001
-	conn.window = newTCPWindow(clientStackProfile, conn.localISN)
+	conn.window = newTCPWindow(linuxStackProfile, conn.localISN, 1460)
 	conn.mu.Unlock()
 	serverEndpoint := netip.AddrPortFrom(serverAddr.Addr(), serverAddr.Port())
 	synAck := buildSegment(serverEndpoint, conn.local, 5000, 1001, tcpFlagSYN|tcpFlagACK, testServerSynHeader(), nil)
@@ -978,17 +979,17 @@ func TestClientSequenceDoesNotAdvanceOnSendFailure(t *testing.T) {
 
 func testClientSynHeader() segmentHeader {
 	return segmentHeader{
-		ttl:     clientTTL,
-		window:  synWindow,
-		options: clientSynOptions(1460),
+		ttl:     linuxTTL,
+		window:  synWindowField(1460, false, false),
+		options: clientSynOptions(1460, 1),
 	}
 }
 
 func testClientHeader(ipID uint16) segmentHeader {
 	return segmentHeader{
-		ttl:    clientTTL,
+		ttl:    linuxTTL,
 		ipID:   ipID,
-		window: uint16(clientWindow >> clientWindowScale),
+		window: uint16(linuxWindow >> linuxWindowScale),
 	}
 }
 
@@ -1012,7 +1013,7 @@ func TestClientResetFollowsRFC5961(t *testing.T) {
 	conn.state = clientStateHandshaking
 	conn.localISN = 3000
 	conn.sndNext = 3001
-	conn.window = newTCPWindow(clientStackProfile, conn.localISN)
+	conn.window = newTCPWindow(linuxStackProfile, conn.localISN, 1460)
 	conn.mu.Unlock()
 	conn.handlePacket(buildSegment(serverAddr, conn.local, 7000, 3001, tcpFlagSYN|tcpFlagACK, testServerSynHeader(), nil))
 	conn.mu.Lock()
@@ -1088,7 +1089,7 @@ func TestListenerResetFollowsRFC5961(t *testing.T) {
 	listener.socket4.close()
 	dst := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), serverPort)
 	next := stream.sequence.next
-	if got, want := stream.window.receiveWindow(), uint32(serverWindow); got != want {
+	if got, want := stream.window.receiveWindow(), uint32(linuxWindow); got != want {
 		t.Fatalf("established server window %d, want %d", got, want)
 	}
 	listener.handleRawPacket(buildSegment(src, dst, next+2<<20, 5001, tcpFlagRST, testClientHeader(2), nil), nil, 0, time.Now())
@@ -1215,8 +1216,8 @@ func TestPathMTUOptions(t *testing.T) {
 	defer listenerConn.Close()
 	listener := listenerConn.(*Listener)
 	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 20450}
-	if limit := listener.MaxPayload(remote); limit != 1380 {
-		t.Fatalf("listener payload limit %d, want 1380", limit)
+	if limit := listener.MaxPayload(remote); limit != 1368 {
+		t.Fatalf("listener payload limit %d, want 1368", limit)
 	}
 	serverAddr := netip.MustParseAddrPort("127.0.0.1:" + strconv.Itoa(int(serverPort)))
 	client, err := Dial(context.Background(), ClientOptions{
@@ -1230,10 +1231,10 @@ func TestPathMTUOptions(t *testing.T) {
 		t.Fatalf("dial: %v", err)
 	}
 	defer client.Close()
-	if limit := client.(*clientConn).MaxPayload(nil); limit != 1380 {
-		t.Fatalf("client payload limit %d, want 1380", limit)
+	if limit := client.(*clientConn).MaxPayload(nil); limit != 1368 {
+		t.Fatalf("client payload limit %d, want 1368", limit)
 	}
-	if _, err = client.WriteTo(make([]byte, 1381), remote); !errors.Is(err, syscall.EMSGSIZE) {
+	if _, err = client.WriteTo(make([]byte, 1369), remote); !errors.Is(err, syscall.EMSGSIZE) {
 		t.Fatalf("expected EMSGSIZE, got %v", err)
 	}
 }

@@ -700,7 +700,7 @@ func newDatagramUnitConn(t *testing.T, handler Handler) *datagramUnitConn {
 	if handler == nil {
 		handler = newTestHandler()
 	}
-	conn := newConn(socket, udpio.New(socket), result, socket.remoteAddr, Config{}, Dependencies{}, true, true)
+	conn := newConn(socket, udpio.New(socket), result, socket.remoteAddr, Config{}, Dependencies{}, true, true, nil)
 	conn.handler = handler
 	conn.start()
 	t.Cleanup(func() {

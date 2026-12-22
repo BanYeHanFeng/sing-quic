@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-quic/udpx/handshake"
+	"github.com/sagernet/sing-quic/udpx/internal/trace"
 	"github.com/sagernet/sing-quic/udpx/udpio"
 	E "github.com/sagernet/sing/common/exceptions"
 )
@@ -33,15 +34,39 @@ func Dial(ctx context.Context, socket net.PacketConn, remote net.Addr, credentia
 		return nil, err
 	}
 	defer clientHandshake.Close()
-	result, pending, err := runClientHandshake(ctx, socket, remote, clientHandshake)
+	tracer := trace.New(deps.Trace, "client", cidHex(clientHandshake.LocalID()), deps.Logger)
+	detachTracer := func() {}
+	if tracer != nil {
+		detachTracer = attachConnectionTracer(socket, remote, true, tracer)
+	}
+	if tracer != nil {
+		tracer.Record("udpx:handshake_started", trace.HandshakeEvent{
+			Remote:  remote.String(),
+			LocalID: cidHex(clientHandshake.LocalID()),
+		})
+	}
+	result, pending, err := runClientHandshake(ctx, socket, remote, clientHandshake, tracer)
 	if err != nil {
+		if tracer != nil {
+			tracer.Record("udpx:handshake_failed", trace.HandshakeFailed{Remote: remote.String(), Reason: err.Error()})
+		}
+		detachTracer()
+		tracer.Close()
 		return nil, err
 	}
-	c := newConn(socket, udpio.New(socket), result, remote, config, deps, true, true)
+	c := newConn(socket, udpio.New(socket), result, remote, config, deps, true, true, tracer)
 	handler := deps.NewHandler(c)
 	if handler == nil {
 		rejected := E.New("the handler rejected the connection")
+		if tracer != nil {
+			tracer.Record("udpx:handshake_failed", trace.HandshakeFailed{Remote: remote.String(), Reason: rejected.Error()})
+		}
 		c.cancel(rejected)
+		if c.detachTracer != nil {
+			c.detachTracer()
+			c.detachTracer = nil
+		}
+		tracer.Close()
 		_ = socket.Close()
 		return nil, rejected
 	}
@@ -60,7 +85,7 @@ func Dial(ctx context.Context, socket net.PacketConn, remote net.Addr, credentia
 	return c, nil
 }
 
-func runClientHandshake(ctx context.Context, socket net.PacketConn, remote net.Addr, clientHandshake *handshake.ClientHandshake) (*handshake.Result, [][]byte, error) {
+func runClientHandshake(ctx context.Context, socket net.PacketConn, remote net.Addr, clientHandshake *handshake.ClientHandshake, tracer *trace.Recorder) (*handshake.Result, [][]byte, error) {
 	if err := socket.SetReadDeadline(time.Time{}); err != nil {
 		return nil, nil, E.Cause(err, "clear handshake read deadline")
 	}
@@ -101,6 +126,9 @@ func runClientHandshake(ctx context.Context, socket net.PacketConn, remote net.A
 			if !sameAddr(source, remote) {
 				continue
 			}
+			if tracer != nil {
+				tracer.Record("udpx:handshake_packet", trace.HandshakePacket{Direction: "received", Length: n})
+			}
 			packet := make([]byte, n)
 			copy(packet, buffer[:n])
 			select {
@@ -112,7 +140,13 @@ func runClientHandshake(ctx context.Context, socket net.PacketConn, remote net.A
 		}
 	}()
 	result, runErr := clientHandshake.Run(ctx, func(packet []byte) error {
+		if tracer != nil {
+			tracer.Record("udpx:handshake_packet", trace.HandshakePacket{Direction: "sent", Length: len(packet)})
+		}
 		_, err := socket.WriteTo(packet, remote)
+		if err != nil && tracer != nil {
+			tracer.Record("udpx:failure", trace.FailureEvent{Operation: "handshake_send", Target: remote.String(), Reason: err.Error()})
+		}
 		return err
 	}, recv)
 	close(stop)

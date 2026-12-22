@@ -1,37 +1,39 @@
-// Package trace implements the udpx qlog writer. Recording is opt-in: New
-// returns nil when tracing is disabled and every method is safe on a nil
+// Package trace implements the udpx trace log writer. Recording is opt-in:
+// New returns nil when tracing is disabled and every method is safe on a nil
 // recorder, so the hot path pays one pointer check and nothing else.
+//
+// Every trace file is line-delimited JSON with a flat top-level object per
+// line: {"time":<ms>,"event":"<name>",...event fields...}. Files are plain
+// text with the .udpxlog extension and share the configured directory size
+// limit.
 package trace
 
 import (
+	"bufio"
 	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing/common/logger"
-
-	"github.com/klauspost/compress/zstd"
 )
 
 const (
-	QueueSize         = 4096
-	RecordSeparator   = 0x1e
-	FileExt           = ".sqlog"
-	CompressedExt     = ".zst"
-	DefaultCapacity   = 384
-	CompressionWindow = 256 << 10
-	AccountChunk      = 32 << 10
-	WriteChunk        = 32 << 10
-	FlushInterval     = time.Second
+	FormatVersion   = 1
+	QueueSize       = 4096
+	FileExt         = ".udpxlog"
+	DefaultCapacity = 384
+	WriteChunk      = 32 << 10
+	FlushInterval   = time.Second
 )
 
 func IsFile(name string) bool {
-	return strings.HasSuffix(name, FileExt) || strings.HasSuffix(name, FileExt+CompressedExt)
+	return strings.HasSuffix(name, FileExt)
 }
 
 type Options struct {
@@ -108,17 +110,6 @@ func (d *directory) reserve(size int64) bool {
 	}
 }
 
-type output struct {
-	writer  io.Writer
-	written atomic.Int64
-}
-
-func (o *output) Write(p []byte) (int, error) {
-	n, err := o.writer.Write(p)
-	o.written.Add(int64(n))
-	return n, err
-}
-
 type Recorder struct {
 	start     time.Time
 	path      string
@@ -131,7 +122,7 @@ type Recorder struct {
 	done      chan struct{}
 }
 
-func New(options Options, vantage string, groupID string, log logger.Logger) *Recorder {
+func New(options Options, role string, id string, log logger.Logger) *Recorder {
 	if options.Path == "" {
 		return nil
 	}
@@ -148,7 +139,7 @@ func New(options Options, vantage string, groupID string, log logger.Logger) *Re
 		capacity = DefaultCapacity
 	}
 	now := time.Now()
-	path := filepath.Join(options.Path, vantage+"-"+groupID+"-"+now.Format("20060102T150405.000000")+FileExt+CompressedExt)
+	path := filepath.Join(options.Path, role+"-"+id+"-"+now.Format("20060102T150405.000000")+FileExt)
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		log.Debug("udpx: create trace file: ", err)
@@ -162,7 +153,7 @@ func New(options Options, vantage string, groupID string, log logger.Logger) *Re
 		events:    make(chan event, QueueSize),
 		done:      make(chan struct{}),
 	}
-	go recorder.run(file, vantage, groupID)
+	go recorder.run(file, role, id)
 	return recorder
 }
 
@@ -208,198 +199,129 @@ func (r *Recorder) Close() {
 	<-r.done
 }
 
-func (r *Recorder) run(file io.WriteCloser, vantage string, groupID string) {
-	sink, err := newSink(r, file, r.directory)
-	if err != nil {
-		r.logger.Debug("udpx: create trace encoder: ", err)
-		_ = file.Close()
-		_ = os.Remove(r.path)
-		r.directory.release()
-		close(r.done)
-		return
+func (r *Recorder) run(file io.WriteCloser, role string, id string) {
+	defer close(r.done)
+	sink := newSink(r, file)
+	sink.writeRecord(0, "udpx:trace_started", TraceStarted{
+		Format:  "udpx-trace",
+		Version: FormatVersion,
+		Role:    role,
+		ID:      id,
+	})
+	ticker := time.NewTicker(FlushInterval)
+	defer ticker.Stop()
+drain:
+	for {
+		select {
+		case queued, loaded := <-r.events:
+			if !loaded {
+				break drain
+			}
+			if !sink.writeRecord(queued.at, queued.name, queued.data) {
+				sink.dropped++
+				continue
+			}
+			sink.events++
+			if len(sink.buffer) >= WriteChunk {
+				sink.flush()
+			}
+		case <-ticker.C:
+			sink.flush()
+		}
 	}
-	if sink.writeHeader(vantage, groupID) {
-		sink.writeEvents()
+	r.mu.Lock()
+	sink.dropped += r.dropped
+	r.mu.Unlock()
+	if sink.dropped > 0 || sink.truncated {
+		sink.appendSummary(time.Since(r.start))
 	}
 	sink.finish()
 	_ = file.Close()
-	if sink.records == 0 {
+	if sink.events == 0 {
 		_ = os.Remove(r.path)
 	}
 	r.directory.release()
-	close(r.done)
 }
 
 type sink struct {
 	recorder  *Recorder
-	output    *output
-	encoder   *zstd.Encoder
+	writer    *bufio.Writer
 	buffer    []byte
-	pending   int
-	directory *directory
-	written   int
-	records   int
 	events    int
 	dropped   int
+	written   int64
 	truncated bool
 	failure   error
 }
 
-func newSink(recorder *Recorder, target io.Writer, directory *directory) (*sink, error) {
-	charged := &output{writer: target}
-	encoder, err := zstd.NewWriter(charged,
-		zstd.WithEncoderLevel(zstd.SpeedFastest),
-		zstd.WithEncoderConcurrency(1),
-		zstd.WithLowerEncoderMem(true),
-		zstd.WithWindowSize(CompressionWindow),
-	)
-	if err != nil {
-		return nil, err
-	}
-	return &sink{recorder: recorder, output: charged, encoder: encoder, directory: directory}, nil
-}
-
-func (s *sink) writeHeader(vantage string, groupID string) bool {
-	header := fileHeader{
-		FileSchema:          "urn:ietf:params:qlog:file:sequential",
-		SerializationFormat: "application/qlog+json-seq",
-		Title:               "udpx qlog",
-		Trace: headerTrace{
-			VantagePoint: headerVantagePoint{Type: vantage},
-			CommonFields: headerCommonFields{
-				GroupID: groupID,
-				ReferenceTime: headerReferenceTime{
-					ClockType:     "monotonic",
-					Epoch:         "unknown",
-					WallClockTime: s.recorder.start.Format(time.RFC3339Nano),
-				},
-			},
-		},
-		QlogFormat:  "JSON-SEQ",
-		QlogVersion: "0.3",
-	}
-	line, err := json.Marshal(header)
-	if err != nil {
-		return false
-	}
-	return s.put(line)
-}
-
-func (s *sink) writeEvents() {
-	flushed := time.Now()
-	for queued := range s.recorder.events {
-		if !s.appendRecord(queued.at, queued.name, queued.data) {
-			s.dropped++
-			continue
-		}
-		s.events++
-		if s.pending >= AccountChunk || time.Since(flushed) >= FlushInterval {
-			s.flush()
-			flushed = time.Now()
-		}
-	}
-	s.recorder.mu.Lock()
-	s.dropped += s.recorder.dropped
-	s.recorder.mu.Unlock()
-	if s.dropped == 0 && !s.truncated {
-		return
-	}
-	if s.failure != nil {
-		return
-	}
-	start := len(s.buffer)
-	s.buffer = append(s.buffer, RecordSeparator)
-	s.buffer = appendRecord(s.buffer, time.Since(s.recorder.start), "udpx:trace_closed", Closed{
-		Events:  s.events,
-		Dropped: s.dropped,
-		Bytes:   s.written,
-	})
-	s.buffer = append(s.buffer, '\n')
-	s.pending += len(s.buffer) - start
-	s.records++
-	if len(s.buffer) >= WriteChunk {
-		s.writeBuffer()
+func newSink(recorder *Recorder, file io.Writer) *sink {
+	return &sink{
+		recorder: recorder,
+		writer:   bufio.NewWriterSize(file, WriteChunk),
 	}
 }
 
-func (s *sink) appendRecord(at time.Duration, name string, data any) bool {
+func (s *sink) writeRecord(at time.Duration, name string, data any) bool {
 	if s.failure != nil || s.truncated {
 		return false
 	}
-	start := len(s.buffer)
-	s.buffer = append(s.buffer, RecordSeparator)
-	s.buffer = appendRecord(s.buffer, at, name, data)
-	s.buffer = append(s.buffer, '\n')
-	s.pending += len(s.buffer) - start
-	s.records++
-	if len(s.buffer) >= WriteChunk {
-		s.writeBuffer()
-	}
+	s.buffer = appendEventLine(s.buffer, at, name, data)
 	return s.failure == nil && !s.truncated
-}
-
-func (s *sink) put(line []byte) bool {
-	if s.failure != nil || s.truncated {
-		return false
-	}
-	start := len(s.buffer)
-	s.buffer = append(s.buffer, RecordSeparator)
-	s.buffer = append(s.buffer, line...)
-	s.buffer = append(s.buffer, '\n')
-	s.pending += len(s.buffer) - start
-	s.records++
-	if len(s.buffer) >= WriteChunk {
-		s.writeBuffer()
-	}
-	return s.failure == nil && !s.truncated
-}
-
-func (s *sink) writeBuffer() {
-	if s.failure != nil || len(s.buffer) == 0 {
-		return
-	}
-	_, err := s.encoder.Write(s.buffer)
-	s.buffer = s.buffer[:0]
-	if err != nil {
-		s.fail(err)
-	}
 }
 
 func (s *sink) flush() {
 	if s.failure != nil {
 		return
 	}
-	s.writeBuffer()
-	if s.failure != nil {
-		return
+	if len(s.buffer) > 0 {
+		if !s.truncated && s.recorder.directory != nil {
+			if !s.recorder.directory.reserve(int64(len(s.buffer))) {
+				s.buffer = s.buffer[:0]
+				s.exhausted()
+				return
+			}
+		}
+		written, err := s.writer.Write(s.buffer)
+		s.written += int64(written)
+		s.buffer = s.buffer[:0]
+		if err != nil {
+			s.fail(err)
+			return
+		}
 	}
-	if err := s.encoder.Flush(); err != nil {
+	if err := s.writer.Flush(); err != nil {
 		s.fail(err)
 		return
 	}
-	s.pending = 0
-	s.account()
 }
 
 func (s *sink) finish() {
-	s.writeBuffer()
-	if err := s.encoder.Close(); err != nil && s.failure == nil {
-		s.fail(err)
+	s.flush()
+	if s.failure != nil {
+		return
 	}
-	if s.failure == nil {
-		s.account()
+	if err := s.writer.Flush(); err != nil {
+		s.fail(err)
 	}
 }
 
-func (s *sink) account() {
-	written := int(s.output.written.Load())
-	delta := int64(written - s.written)
-	s.written = written
-	if delta <= 0 || s.truncated {
-		return
+func (s *sink) appendSummary(at time.Duration) {
+	s.buffer = appendEventLine(s.buffer, at, "udpx:trace_closed", Closed{
+		Events:  s.events,
+		Dropped: s.dropped,
+		Bytes:   int(s.written),
+	})
+	if len(s.buffer) > 0 {
+		written, err := s.writer.Write(s.buffer)
+		s.written += int64(written)
+		s.buffer = s.buffer[:0]
+		if err != nil {
+			s.fail(err)
+			return
+		}
 	}
-	if !s.directory.reserve(delta) {
-		s.exhausted()
+	if err := s.writer.Flush(); err != nil {
+		s.fail(err)
 	}
 }
 
@@ -413,34 +335,26 @@ func (s *sink) exhausted() {
 		return
 	}
 	s.truncated = true
-	s.recorder.logger.Debug("udpx: trace directory ", s.directory.path, " is full at ", s.directory.limit, " bytes, stopped the trace at ", s.written, " bytes after ", s.events, " events")
+	s.recorder.logger.Debug("udpx: trace directory ", s.recorder.directory.path, " is full at ", s.recorder.directory.limit, " bytes, stopped the trace at ", s.written, " bytes after ", s.events, " events")
 }
 
-type fileHeader struct {
-	FileSchema          string      `json:"file_schema"`
-	SerializationFormat string      `json:"serialization_format"`
-	Title               string      `json:"title"`
-	Trace               headerTrace `json:"trace"`
-	QlogFormat          string      `json:"qlog_format"`
-	QlogVersion         string      `json:"qlog_version"`
-}
-
-type headerTrace struct {
-	VantagePoint headerVantagePoint `json:"vantage_point"`
-	CommonFields headerCommonFields `json:"common_fields"`
-}
-
-type headerVantagePoint struct {
-	Type string `json:"type"`
-}
-
-type headerCommonFields struct {
-	GroupID       string              `json:"group_id"`
-	ReferenceTime headerReferenceTime `json:"reference_time"`
-}
-
-type headerReferenceTime struct {
-	ClockType     string `json:"clock_type"`
-	Epoch         string `json:"epoch"`
-	WallClockTime string `json:"wall_clock_time"`
+func appendEventLine(dst []byte, at time.Duration, name string, data any) []byte {
+	dst = append(dst, `{"time":`...)
+	dst = strconv.AppendFloat(dst, float64(at)/float64(time.Millisecond), 'f', 3, 64)
+	dst = append(dst, `,"event":`...)
+	dst = strconv.AppendQuote(dst, name)
+	if data != nil {
+		payload, err := json.Marshal(data)
+		if err == nil {
+			switch {
+			case len(payload) > 2 && payload[0] == '{':
+				dst = append(dst, ',')
+				dst = append(dst, payload[1:len(payload)-1]...)
+			case len(payload) > 0 && string(payload) != "{}" && string(payload) != "null":
+				dst = append(dst, `,"data":`...)
+				dst = append(dst, payload...)
+			}
+		}
+	}
+	return append(dst, '}', '\n')
 }
