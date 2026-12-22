@@ -2,14 +2,14 @@
 // New returns nil when tracing is disabled and every method is safe on a nil
 // recorder, so the hot path pays one pointer check and nothing else.
 //
-// Every trace file is line-delimited JSON with a flat top-level object per
-// line: {"time":<ms>,"event":"<name>",...event fields...}. Files are plain
-// text with the .udpxlog extension and share the configured directory size
-// limit.
+// Every trace file is a zstd stream of line-delimited JSON with a flat
+// top-level object per line: {"time":<ms>,"event":"<name>",...event fields...}.
+// Files use the .udpxlog.zst extension and share the configured directory size
+// limit, charged in compressed bytes.
 package trace
 
 import (
-	"bufio"
+	"bytes"
 	"encoding/json"
 	"io"
 	"os"
@@ -21,19 +21,43 @@ import (
 	"time"
 
 	"github.com/sagernet/sing/common/logger"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 const (
-	FormatVersion   = 1
-	QueueSize       = 4096
-	FileExt         = ".udpxlog"
-	DefaultCapacity = 384
-	WriteChunk      = 32 << 10
-	FlushInterval   = time.Second
+	FormatVersion     = 1
+	QueueSize         = 4096
+	FileExt           = ".udpxlog"
+	CompressedExt     = ".zst"
+	DefaultCapacity   = 384
+	CompressionWindow = 256 << 10
+	WriteChunk        = 32 << 10
+	FlushInterval     = time.Second
 )
 
+var zstdMagic = []byte{0x28, 0xb5, 0x2f, 0xfd}
+
 func IsFile(name string) bool {
-	return strings.HasSuffix(name, FileExt)
+	return strings.HasSuffix(name, FileExt) || strings.HasSuffix(name, FileExt+CompressedExt)
+}
+
+// ReadFile returns the decompressed contents of a trace file. Plain text logs
+// written by older builds are returned unchanged.
+func ReadFile(path string) ([]byte, error) {
+	compressed, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.HasPrefix(compressed, zstdMagic) {
+		return compressed, nil
+	}
+	decoder, err := zstd.NewReader(bytes.NewReader(compressed), zstd.WithDecoderConcurrency(1))
+	if err != nil {
+		return nil, err
+	}
+	defer decoder.Close()
+	return io.ReadAll(decoder)
 }
 
 type Options struct {
@@ -139,7 +163,7 @@ func New(options Options, role string, id string, log logger.Logger) *Recorder {
 		capacity = DefaultCapacity
 	}
 	now := time.Now()
-	path := filepath.Join(options.Path, role+"-"+id+"-"+now.Format("20060102T150405.000000")+FileExt)
+	path := filepath.Join(options.Path, role+"-"+id+"-"+now.Format("20060102T150405.000000")+FileExt+CompressedExt)
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		log.Debug("udpx: create trace file: ", err)
@@ -201,7 +225,14 @@ func (r *Recorder) Close() {
 
 func (r *Recorder) run(file io.WriteCloser, role string, id string) {
 	defer close(r.done)
-	sink := newSink(r, file)
+	sink, err := newSink(r, file)
+	if err != nil {
+		r.logger.Debug("udpx: create trace encoder: ", err)
+		_ = file.Close()
+		_ = os.Remove(r.path)
+		r.directory.release()
+		return
+	}
 	sink.writeRecord(0, "udpx:trace_started", TraceStarted{
 		Format:  "udpx-trace",
 		Version: FormatVersion,
@@ -243,9 +274,21 @@ drain:
 	r.directory.release()
 }
 
+type counter struct {
+	writer  io.Writer
+	written int64
+}
+
+func (c *counter) Write(p []byte) (int, error) {
+	n, err := c.writer.Write(p)
+	c.written += int64(n)
+	return n, err
+}
+
 type sink struct {
 	recorder  *Recorder
-	writer    *bufio.Writer
+	counter   *counter
+	encoder   *zstd.Encoder
 	buffer    []byte
 	events    int
 	dropped   int
@@ -254,11 +297,18 @@ type sink struct {
 	failure   error
 }
 
-func newSink(recorder *Recorder, file io.Writer) *sink {
-	return &sink{
-		recorder: recorder,
-		writer:   bufio.NewWriterSize(file, WriteChunk),
+func newSink(recorder *Recorder, target io.Writer) (*sink, error) {
+	counter := &counter{writer: target}
+	encoder, err := zstd.NewWriter(counter,
+		zstd.WithEncoderLevel(zstd.SpeedFastest),
+		zstd.WithEncoderConcurrency(1),
+		zstd.WithLowerEncoderMem(true),
+		zstd.WithWindowSize(CompressionWindow),
+	)
+	if err != nil {
+		return nil, err
 	}
+	return &sink{recorder: recorder, counter: counter, encoder: encoder}, nil
 }
 
 func (s *sink) writeRecord(at time.Duration, name string, data any) bool {
@@ -266,42 +316,44 @@ func (s *sink) writeRecord(at time.Duration, name string, data any) bool {
 		return false
 	}
 	s.buffer = appendEventLine(s.buffer, at, name, data)
-	return s.failure == nil && !s.truncated
+	return true
 }
 
 func (s *sink) flush() {
 	if s.failure != nil {
 		return
 	}
-	if len(s.buffer) > 0 {
-		if !s.truncated && s.recorder.directory != nil {
-			if !s.recorder.directory.reserve(int64(len(s.buffer))) {
-				s.buffer = s.buffer[:0]
-				s.exhausted()
-				return
-			}
-		}
-		written, err := s.writer.Write(s.buffer)
-		s.written += int64(written)
-		s.buffer = s.buffer[:0]
-		if err != nil {
-			s.fail(err)
-			return
-		}
-	}
-	if err := s.writer.Flush(); err != nil {
-		s.fail(err)
-		return
-	}
-}
-
-func (s *sink) finish() {
-	s.flush()
+	s.writeBuffer()
 	if s.failure != nil {
 		return
 	}
-	if err := s.writer.Flush(); err != nil {
+	if err := s.encoder.Flush(); err != nil {
 		s.fail(err)
+		return
+	}
+	s.account()
+}
+
+func (s *sink) writeBuffer() {
+	if len(s.buffer) == 0 {
+		return
+	}
+	if _, err := s.encoder.Write(s.buffer); err != nil {
+		s.fail(err)
+		return
+	}
+	s.buffer = s.buffer[:0]
+}
+
+func (s *sink) finish() {
+	if s.failure == nil {
+		s.writeBuffer()
+	}
+	if err := s.encoder.Close(); err != nil && s.failure == nil {
+		s.fail(err)
+	}
+	if s.failure == nil {
+		s.account()
 	}
 }
 
@@ -311,17 +363,18 @@ func (s *sink) appendSummary(at time.Duration) {
 		Dropped: s.dropped,
 		Bytes:   int(s.written),
 	})
-	if len(s.buffer) > 0 {
-		written, err := s.writer.Write(s.buffer)
-		s.written += int64(written)
-		s.buffer = s.buffer[:0]
-		if err != nil {
-			s.fail(err)
-			return
-		}
+	s.flush()
+}
+
+func (s *sink) account() {
+	written := s.counter.written
+	delta := written - s.written
+	s.written = written
+	if delta <= 0 || s.truncated {
+		return
 	}
-	if err := s.writer.Flush(); err != nil {
-		s.fail(err)
+	if s.recorder.directory != nil && !s.recorder.directory.reserve(delta) {
+		s.exhausted()
 	}
 }
 

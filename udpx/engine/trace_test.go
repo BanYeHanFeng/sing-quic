@@ -53,7 +53,7 @@ func engineTraceFiles(t *testing.T, dir string) []string {
 
 func readEngineTrace(t *testing.T, path string) []tracedRecord {
 	t.Helper()
-	content, err := os.ReadFile(path)
+	content, err := trace.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}

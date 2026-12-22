@@ -1,6 +1,7 @@
 package trace
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"os"
@@ -47,7 +48,7 @@ func traceFiles(t *testing.T, dir string) []string {
 
 func readTrace(t *testing.T, path string) []tracedRecord {
 	t.Helper()
-	content, err := os.ReadFile(path)
+	content, err := ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,6 +70,23 @@ func readTrace(t *testing.T, path string) []tracedRecord {
 		records = append(records, record)
 	}
 	return records
+}
+
+func TestReadFileLegacyPlainText(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "legacy"+FileExt)
+	line := `{"time":1.000,"event":"udpx:trace_started"}` + "\n"
+	err := os.WriteFile(path, []byte(line), 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content, err := ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != line {
+		t.Fatalf("the legacy trace reads as %q", content)
+	}
 }
 
 func TestRecorderDisabledIsNil(t *testing.T) {
@@ -138,8 +156,15 @@ func TestRecorderWritesLog(t *testing.T) {
 	if !strings.HasPrefix(filepath.Base(files[0]), "client-0123456789abcdef-") {
 		t.Fatalf("the trace file is named %s", filepath.Base(files[0]))
 	}
-	if !strings.HasSuffix(files[0], FileExt) {
+	if !strings.HasSuffix(files[0], FileExt+CompressedExt) {
 		t.Fatalf("the trace file is named %s", filepath.Base(files[0]))
+	}
+	compressed, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.HasPrefix(compressed, zstdMagic) {
+		t.Fatalf("the trace file is not zstd compressed: %q", compressed[:min(len(compressed), 16)])
 	}
 	records := readTrace(t, files[0])
 	var started TraceStarted
@@ -320,7 +345,7 @@ func TestRecorderCapacityCountsExistingFiles(t *testing.T) {
 
 func TestRecorderDroppedEvents(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, "client-0123456789abcdef-20260101T000000.000000"+FileExt)
+	path := filepath.Join(dir, "client-0123456789abcdef-20260101T000000.000000"+FileExt+CompressedExt)
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		t.Fatal(err)
@@ -370,7 +395,10 @@ func (failingFile) Close() error {
 
 func TestRecorderWriteFailureStopsWriting(t *testing.T) {
 	recorder := &Recorder{start: time.Now(), logger: logger.NOP()}
-	sink := newSink(recorder, failingFile{})
+	sink, err := newSink(recorder, failingFile{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	sink.writeRecord(0, "udpx:trace_started", nil)
 	sink.flush()
 	if failure := sink.failure; failure == nil || !errors.Is(failure, syscall.ENOSPC) {
@@ -382,7 +410,7 @@ func TestRecorderWriteFailureStopsWriting(t *testing.T) {
 	dir := t.TempDir()
 	recorder = &Recorder{
 		start:     time.Now(),
-		path:      filepath.Join(dir, "client-0123456789abcdef-20260101T000000.000000"+FileExt),
+		path:      filepath.Join(dir, "client-0123456789abcdef-20260101T000000.000000"+FileExt+CompressedExt),
 		directory: acquireDirectory(dir, 1),
 		logger:    logger.NOP(),
 		events:    make(chan event, 4),

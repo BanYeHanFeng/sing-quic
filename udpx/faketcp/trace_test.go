@@ -16,6 +16,7 @@ import (
 
 	"github.com/sagernet/sing-quic/udpx/engine"
 	"github.com/sagernet/sing-quic/udpx/handshake"
+	"github.com/sagernet/sing-quic/udpx/internal/trace"
 	"github.com/sagernet/sing-quic/udpx/udpio"
 	"github.com/sagernet/sing/common/logger"
 )
@@ -285,10 +286,10 @@ func TestUDPXTracingEndToEnd(t *testing.T) {
 	}
 	var combined strings.Builder
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".udpxlog") {
+		if entry.IsDir() || !trace.IsFile(entry.Name()) {
 			continue
 		}
-		content, err := os.ReadFile(filepath.Join(traceDir, entry.Name()))
+		content, err := trace.ReadFile(filepath.Join(traceDir, entry.Name()))
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -17,6 +17,7 @@ import (
 
 	"github.com/sagernet/sing-quic/internal/leakcheck"
 	"github.com/sagernet/sing-quic/udpx/engine"
+	"github.com/sagernet/sing-quic/udpx/internal/trace"
 	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -654,12 +655,12 @@ func waitChannelActions(t *testing.T, dir string, ready func(actions map[string]
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		actions := make(map[string]int)
-		matches, err := filepath.Glob(filepath.Join(dir, "*.udpxlog"))
+		matches, err := filepath.Glob(filepath.Join(dir, "*"+trace.FileExt+trace.CompressedExt))
 		if err != nil {
 			t.Fatal(err)
 		}
 		for _, match := range matches {
-			content, err := os.ReadFile(match)
+			content, err := trace.ReadFile(match)
 			if err != nil {
 				continue
 			}
