@@ -351,6 +351,7 @@ func TestTraceWriteResult(t *testing.T) {
 	}
 	conn.traceWriteResult(metas, 2, syscall.EMSGSIZE)
 	conn.tracePacketLost(2, "reorder_threshold", 1200)
+	conn.tracePTOProbe(2, 1)
 	conn.traceMTUProbeFailed(1400, "message_too_long")
 	conn.traceMTUReduced(1232, 1400)
 	conn.traceDatagramDropped(4, 128, "send_queue_full")
@@ -376,7 +377,7 @@ func TestTraceWriteResult(t *testing.T) {
 		}
 	}
 	for _, name := range []string{
-		"recovery:packet_lost", "mtu:probe_failed", "mtu:reduced",
+		"recovery:packet_lost", "recovery:pto_probe", "mtu:probe_failed", "mtu:reduced",
 		"datagram:dropped", "datagram:refragmented", "recovery:probe_timeout", "recovery:path_validated",
 		"stream:opened",
 	} {
@@ -398,6 +399,7 @@ func TestTraceDisabledZeroCost(t *testing.T) {
 		conn.tracePacketSent(1, 1200, nil)
 		conn.tracePacketDropped(1, 1200, "replay")
 		conn.tracePacketLost(1, "reorder_threshold", 1200)
+		conn.tracePTOProbe(1, 1)
 		conn.traceMetrics()
 		conn.traceMTUProbe(1400, 1, false)
 		conn.traceMTUProbeFailed(1400, "timeout")

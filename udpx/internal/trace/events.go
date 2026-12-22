@@ -104,6 +104,11 @@ type ProbeTimeout struct {
 	Action string `json:"action"`
 }
 
+type PTOProbe struct {
+	PacketNumber uint64 `json:"packet_number,omitempty"`
+	ProbeCount   int    `json:"probe_count,omitempty"`
+}
+
 type PathValidated struct {
 	Generation uint64 `json:"generation"`
 }

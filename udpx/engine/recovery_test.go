@@ -192,8 +192,21 @@ func TestDelayedAckUsesSmoothedRTT(t *testing.T) {
 	c.rx.accept(5, now)
 	c.rx.accept(3, now)
 	c.rx.noteAckEliciting(true, now, c.delayedAck())
-	if !c.rx.ackDue(now) {
-		t.Fatal("out of order packet did not trigger an immediate ack")
+	if c.rx.ackDue(now) {
+		t.Fatal("out of order packet triggered an uncoalesced ack")
+	}
+	if !c.rx.ackDue(now.Add(outOfOrderAckDelay)) {
+		t.Fatal("out of order packet did not schedule an ack")
+	}
+	c.rx.accept(4, now.Add(time.Millisecond))
+	c.rx.noteAckEliciting(true, now.Add(time.Millisecond), c.delayedAck())
+	encoded, ok := c.rx.buildAck(now.Add(outOfOrderAckDelay), c.ackRangeLifetime())
+	if !ok {
+		t.Fatal("coalesced ack was not built")
+	}
+	parsed := decodeAckFrame(t, encoded)
+	if parsed.Count != 1 || parsed.Ranges[0] != (wire.PNRange{Start: 3, End: 5}) {
+		t.Fatalf("reordered burst ack ranges %+v", parsed.Ranges[:parsed.Count])
 	}
 }
 
@@ -494,7 +507,7 @@ func unitRemoteAddr() net.Addr {
 	return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3100}
 }
 
-func TestProbeOldestRequeuesAndTimesOut(t *testing.T) {
+func TestPTOProbeDoesNotDeclareLoss(t *testing.T) {
 	unit := newRecoveryUnit(t, Dependencies{}, Config{})
 	c := unit.conn
 	now := time.Unix(1700000000, 0)
@@ -509,35 +522,38 @@ func TestProbeOldestRequeuesAndTimesOut(t *testing.T) {
 	if c.inFlight.len() != len(metas) {
 		t.Fatalf("in flight %d, want %d", c.inFlight.len(), len(metas))
 	}
-	if err := c.probeOldest(now.Add(time.Millisecond)); err != nil {
+	if err := c.ptoProbe(now.Add(time.Millisecond)); err != nil {
 		t.Fatal(err)
 	}
 	if c.statsPTOProbes.Load() != 1 {
 		t.Fatalf("pto probes %d", c.statsPTOProbes.Load())
 	}
-	if c.inFlight.len() != len(metas)-1 {
-		t.Fatalf("oldest packet was not removed: %d", c.inFlight.len())
+	if c.probes != 1 || !c.pingPending {
+		t.Fatalf("probe state: probes=%d ping=%v", c.probes, c.pingPending)
+	}
+	if c.inFlight.len() != len(metas) {
+		t.Fatalf("pto probe declared a packet lost: in flight %d, want %d", c.inFlight.len(), len(metas))
+	}
+	if c.statsPacketsLost.Load() != 0 {
+		t.Fatalf("pto probe declared %d losses", c.statsPacketsLost.Load())
 	}
 	stream.mu.Lock()
-	retransmit := append([]streamRange(nil), stream.retransmit...)
+	retransmit := len(stream.retransmit)
 	stream.mu.Unlock()
-	if len(retransmit) == 0 || retransmit[0].offset != 0 {
-		t.Fatalf("lost range not queued for retransmission: %+v", retransmit)
+	if retransmit != 0 {
+		t.Fatalf("pto probe queued %d ranges for retransmission", retransmit)
 	}
-
-	pingUnit := newRecoveryUnit(t, Dependencies{}, Config{})
-	pingConn := pingUnit.conn
-	pingConn.trackSentPacket(sentMeta{packetNumber: 0, size: 60, ackEliciting: true}, now)
-	if err := pingConn.probeOldest(now); err != nil {
-		t.Fatal(err)
-	}
-	if !pingConn.pingPending {
-		t.Fatal("probe of non-retransmittable packet did not schedule a ping")
-	}
-
 	silence := c.probeSilence()
-	if err := c.probeOldest(now.Add(silence + time.Millisecond)); err != ErrProbeTimeout {
+	if err := c.ptoProbe(now.Add(silence + time.Millisecond)); err != ErrProbeTimeout {
 		t.Fatalf("probe timeout error %v", err)
+	}
+	c.probes = 1
+	c.probeSince = now.Add(time.Millisecond)
+	largest := metas[len(metas)-1].packetNumber
+	c.handlePeerAck(ackFrameOf(largest, wire.PNRange{Start: metas[0].packetNumber, End: largest}), now.Add(2*time.Millisecond))
+	if c.inFlight.len() != 0 || c.probes != 0 || c.statsPacketsLost.Load() != 0 || c.statsSpuriousLosses.Load() != 0 {
+		t.Fatalf("late ack after probe: inFlight=%d probes=%d lost=%d spurious=%d",
+			c.inFlight.len(), c.probes, c.statsPacketsLost.Load(), c.statsSpuriousLosses.Load())
 	}
 }
 

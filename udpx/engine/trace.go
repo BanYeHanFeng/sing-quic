@@ -188,6 +188,13 @@ func (c *Conn) traceRepath() {
 	c.tracer.Record("recovery:repath", trace.PathRepath{Remote: remoteString})
 }
 
+func (c *Conn) tracePTOProbe(packetNumber uint64, probeCount int) {
+	if c.tracer == nil {
+		return
+	}
+	c.tracer.Record("recovery:pto_probe", trace.PTOProbe{PacketNumber: packetNumber, ProbeCount: probeCount})
+}
+
 func (c *Conn) traceProbeTimeout(action string) {
 	if c.tracer == nil {
 		return

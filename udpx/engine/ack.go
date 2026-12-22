@@ -13,6 +13,7 @@ const (
 	maxAckDelay        = 25 * time.Millisecond
 	timerGranularity   = time.Millisecond
 	initialRTT         = 333 * time.Millisecond
+	outOfOrderAckDelay = 4 * time.Millisecond
 )
 
 type pnRange struct {
@@ -133,7 +134,12 @@ func (t *ackTracker) noteAckEliciting(outOfOrder bool, now time.Time, delay time
 		t.ackAt = now.Add(delay)
 	}
 	t.elicited++
-	if outOfOrder || t.elicited >= ackThreshold {
+	if outOfOrder {
+		deadline := now.Add(outOfOrderAckDelay)
+		if t.ackAt.IsZero() || deadline.Before(t.ackAt) {
+			t.ackAt = deadline
+		}
+	} else if t.elicited >= ackThreshold {
 		if t.ackAt.IsZero() || now.Before(t.ackAt) {
 			t.ackAt = now
 		}

@@ -511,7 +511,7 @@ func (c *Conn) ptoDeadline() time.Time {
 	return deadline
 }
 
-func (c *Conn) probeOldest(now time.Time) error {
+func (c *Conn) ptoProbe(now time.Time) error {
 	oldest := c.inFlight.oldest()
 	if oldest == nil {
 		return nil
@@ -524,25 +524,8 @@ func (c *Conn) probeOldest(now time.Time) error {
 		return ErrProbeTimeout
 	}
 	c.statsPTOProbes.Add(1)
-	c.inFlight.remove(oldest.packetNumber)
-	defer c.releaseSentPacket(oldest)
-	requeued := false
-	for _, streamRange := range oldest.ranges {
-		if stream := c.streams[streamRange.streamID]; stream != nil {
-			stream.markLost(streamRange)
-			requeued = true
-		}
-	}
-	for _, control := range oldest.controls {
-		c.queueControlRetransmit(control)
-		requeued = true
-	}
-	if !requeued && !c.mtuProbeInFlight(oldest.packetNumber) {
-		c.pingPending = true
-	}
-	c.statsPacketsLost.Add(1)
-	c.tracePacketLost(oldest.packetNumber, "pto_expired", oldest.size)
-	c.updateCongestionStats()
+	c.pingPending = true
+	c.tracePTOProbe(oldest.packetNumber, c.probes)
 	return nil
 }
 

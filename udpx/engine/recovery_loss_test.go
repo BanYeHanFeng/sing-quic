@@ -233,6 +233,11 @@ func TestAckLossRecoveryThroughPTO(t *testing.T) {
 	waitFor(t, 5*time.Second, func() bool {
 		return pair.client.Stats().PTOProbes > 0
 	}, "ack loss did not trigger a PTO probe")
+	stats := pair.client.Stats()
+	if stats.PacketsLost != 0 || stats.FramesRetransmitted != 0 || stats.SpuriousLosses != 0 {
+		t.Fatalf("lost ACKs were treated as data loss: lost=%d retransmitted=%d spurious=%d",
+			stats.PacketsLost, stats.FramesRetransmitted, stats.SpuriousLosses)
+	}
 	if pair.client.Context().Err() != nil {
 		t.Fatal("connection closed during ack loss")
 	}

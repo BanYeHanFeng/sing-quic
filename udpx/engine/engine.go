@@ -897,7 +897,7 @@ func (c *Conn) runTimers(now time.Time) {
 		c.keepAliveAt = time.Time{}
 	}
 	if c.inFlight.len() > 0 && !now.Before(c.ptoDeadline()) {
-		if err := c.probeOldest(now); err != nil {
+		if err := c.ptoProbe(now); err != nil {
 			c.handleProbeTimeout(now)
 		}
 	}
