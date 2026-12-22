@@ -233,7 +233,7 @@ func BenchmarkDownloadUDP(b *testing.B) {
 			b.Fatalf("listen: %v", err)
 		}
 		b.Cleanup(func() { _ = serverSocket.Close() })
-		listener, err := engine.Listen(serverSocket, benchVerifier{credential: credential}, engine.Config{MTU: 1452}, engine.Dependencies{
+		listener, err := engine.Listen(serverSocket, nil, benchVerifier{credential: credential}, engine.Config{MTU: 1452}, engine.Dependencies{
 			NewHandler: func(*engine.Conn) engine.Handler { return &benchHandler{serve: true} },
 		})
 		if err != nil {
@@ -245,7 +245,7 @@ func BenchmarkDownloadUDP(b *testing.B) {
 			b.Fatalf("client socket: %v", err)
 		}
 		b.Cleanup(func() { _ = clientSocket.Close() })
-		client, err := engine.Dial(context.Background(), clientSocket, serverSocket.LocalAddr(), credential, engine.Config{MTU: 1452}, engine.Dependencies{
+		client, err := engine.Dial(context.Background(), clientSocket, nil, serverSocket.LocalAddr(), credential, engine.Config{MTU: 1452}, engine.Dependencies{
 			NewHandler: func(*engine.Conn) engine.Handler { return &benchHandler{streams: make(chan *engine.Stream, 8)} },
 		})
 		if err != nil {
@@ -269,7 +269,7 @@ func BenchmarkDownloadFakeTCP(b *testing.B) {
 		}
 		listenerConn.(*Listener).ignoreReset.Store(true)
 		b.Cleanup(func() { _ = listenerConn.Close() })
-		udpxListener, err := engine.Listen(listenerConn, benchVerifier{credential: credential}, engine.Config{MTU: 1452}, engine.Dependencies{
+		udpxListener, err := engine.Listen(listenerConn, nil, benchVerifier{credential: credential}, engine.Config{MTU: 1452}, engine.Dependencies{
 			NewHandler: func(*engine.Conn) engine.Handler { return &benchHandler{serve: true} },
 		})
 		if err != nil {
@@ -287,7 +287,7 @@ func BenchmarkDownloadFakeTCP(b *testing.B) {
 		}
 		fakeClient.(*clientConn).ignoreReset.Store(true)
 		b.Cleanup(func() { _ = fakeClient.Close() })
-		client, err := engine.Dial(context.Background(), fakeClient, fakeClient.(*clientConn).RemoteAddr(), credential, engine.Config{MTU: 1452}, engine.Dependencies{
+		client, err := engine.Dial(context.Background(), fakeClient, nil, fakeClient.(*clientConn).RemoteAddr(), credential, engine.Config{MTU: 1452}, engine.Dependencies{
 			NewHandler: func(*engine.Conn) engine.Handler { return &benchHandler{streams: make(chan *engine.Stream, 8)} },
 		})
 		if err != nil {

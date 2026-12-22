@@ -490,7 +490,7 @@ func TestUDPXOverFakeTCP(t *testing.T) {
 
 	credential := handshake.NewCredential("password")
 	serverHandler := newUDPXTestHandler()
-	udpxListener, err := engine.Listen(listenerConn, udpxTestVerifier{credential: credential}, engine.Config{MTU: 1452}, engine.Dependencies{
+	udpxListener, err := engine.Listen(listenerConn, nil, udpxTestVerifier{credential: credential}, engine.Config{MTU: 1452}, engine.Dependencies{
 		NewHandler: func(*engine.Conn) engine.Handler { return serverHandler },
 	})
 	if err != nil {
@@ -509,7 +509,7 @@ func TestUDPXOverFakeTCP(t *testing.T) {
 	}
 	fakeClient.(*clientConn).ignoreReset.Store(true)
 	clientHandler := newUDPXTestHandler()
-	client, err := engine.Dial(context.Background(), fakeClient, fakeClient.(*clientConn).RemoteAddr(), credential, engine.Config{MTU: 1452}, engine.Dependencies{
+	client, err := engine.Dial(context.Background(), fakeClient, nil, fakeClient.(*clientConn).RemoteAddr(), credential, engine.Config{MTU: 1452}, engine.Dependencies{
 		NewHandler: func(*engine.Conn) engine.Handler { return clientHandler },
 	})
 	if err != nil {
@@ -575,7 +575,7 @@ func TestUDPXOverFakeTCPIPv6(t *testing.T) {
 
 	credential := handshake.NewCredential("password")
 	serverHandler := newUDPXTestHandler()
-	udpxListener, err := engine.Listen(listenerConn, udpxTestVerifier{credential: credential}, engine.Config{MTU: 1232}, engine.Dependencies{
+	udpxListener, err := engine.Listen(listenerConn, nil, udpxTestVerifier{credential: credential}, engine.Config{MTU: 1232}, engine.Dependencies{
 		NewHandler: func(*engine.Conn) engine.Handler { return serverHandler },
 	})
 	if err != nil {
@@ -594,7 +594,7 @@ func TestUDPXOverFakeTCPIPv6(t *testing.T) {
 	}
 	fakeClient.(*clientConn).ignoreReset.Store(true)
 	clientHandler := newUDPXTestHandler()
-	client, err := engine.Dial(context.Background(), fakeClient, fakeClient.(*clientConn).RemoteAddr(), credential, engine.Config{MTU: 1232}, engine.Dependencies{
+	client, err := engine.Dial(context.Background(), fakeClient, nil, fakeClient.(*clientConn).RemoteAddr(), credential, engine.Config{MTU: 1232}, engine.Dependencies{
 		NewHandler: func(*engine.Conn) engine.Handler { return clientHandler },
 	})
 	if err != nil {
@@ -657,7 +657,7 @@ func TestUDPXEndsAfterTimeoutWhenFakeTCPPeerCloses(t *testing.T) {
 
 	credential := handshake.NewCredential("password")
 	serverHandler := newUDPXTestHandler()
-	udpxListener, err := engine.Listen(listenerConn, udpxTestVerifier{credential: credential}, engine.Config{MTU: 1452, IdleTimeout: 500 * time.Millisecond}, engine.Dependencies{
+	udpxListener, err := engine.Listen(listenerConn, nil, udpxTestVerifier{credential: credential}, engine.Config{MTU: 1452, IdleTimeout: 500 * time.Millisecond}, engine.Dependencies{
 		NewHandler: func(*engine.Conn) engine.Handler { return serverHandler },
 	})
 	if err != nil {
@@ -675,7 +675,7 @@ func TestUDPXEndsAfterTimeoutWhenFakeTCPPeerCloses(t *testing.T) {
 		t.Fatalf("dial: %v", err)
 	}
 	fakeClient.(*clientConn).ignoreReset.Store(true)
-	client, err := engine.Dial(context.Background(), fakeClient, fakeClient.(*clientConn).RemoteAddr(), credential, engine.Config{MTU: 1452}, engine.Dependencies{
+	client, err := engine.Dial(context.Background(), fakeClient, nil, fakeClient.(*clientConn).RemoteAddr(), credential, engine.Config{MTU: 1452}, engine.Dependencies{
 		NewHandler: func(*engine.Conn) engine.Handler { return newUDPXTestHandler() },
 	})
 	if err != nil {
@@ -723,7 +723,7 @@ func TestUDPXOverFakeTCPBulkStream(t *testing.T) {
 
 	credential := handshake.NewCredential("password")
 	serverHandler := newUDPXTestHandler()
-	udpxListener, err := engine.Listen(listenerConn, udpxTestVerifier{credential: credential}, engine.Config{MTU: 1452}, engine.Dependencies{
+	udpxListener, err := engine.Listen(listenerConn, nil, udpxTestVerifier{credential: credential}, engine.Config{MTU: 1452}, engine.Dependencies{
 		NewHandler: func(*engine.Conn) engine.Handler { return serverHandler },
 	})
 	if err != nil {
@@ -741,7 +741,7 @@ func TestUDPXOverFakeTCPBulkStream(t *testing.T) {
 		t.Fatalf("dial: %v", err)
 	}
 	fakeClient.(*clientConn).ignoreReset.Store(true)
-	client, err := engine.Dial(context.Background(), fakeClient, fakeClient.(*clientConn).RemoteAddr(), credential, engine.Config{MTU: 1452}, engine.Dependencies{
+	client, err := engine.Dial(context.Background(), fakeClient, nil, fakeClient.(*clientConn).RemoteAddr(), credential, engine.Config{MTU: 1452}, engine.Dependencies{
 		NewHandler: func(*engine.Conn) engine.Handler { return newUDPXTestHandler() },
 	})
 	if err != nil {
@@ -834,7 +834,7 @@ func TestUDPXOverFakeTCPMigratesPath(t *testing.T) {
 	credential := handshake.NewCredential("password")
 	serverHandler := newPathMigrationHandler()
 	var serverConn *engine.Conn
-	udpxListener, err := engine.Listen(listenerConn, udpxTestVerifier{credential: credential}, engine.Config{MTU: 1452}, engine.Dependencies{
+	udpxListener, err := engine.Listen(listenerConn, nil, udpxTestVerifier{credential: credential}, engine.Config{MTU: 1452}, engine.Dependencies{
 		NewHandler: func(conn *engine.Conn) engine.Handler {
 			serverConn = conn
 			return serverHandler
@@ -861,12 +861,12 @@ func TestUDPXOverFakeTCPMigratesPath(t *testing.T) {
 	}
 	firstPath := dialFake()
 	clientHandler := newUDPXTestHandler()
-	client, err := engine.Dial(context.Background(), firstPath, firstPath.(*clientConn).RemoteAddr(), credential, engine.Config{MTU: 1452}, engine.Dependencies{
+	client, err := engine.Dial(context.Background(), firstPath, nil, firstPath.(*clientConn).RemoteAddr(), credential, engine.Config{MTU: 1452}, engine.Dependencies{
 		NewHandler: func(*engine.Conn) engine.Handler { return clientHandler },
-		NewPath: func() (net.PacketConn, net.Addr, error) {
+		NewPath: func() (net.PacketConn, net.PacketConn, net.Addr, error) {
 			time.Sleep(200 * time.Millisecond)
 			conn := dialFake()
-			return conn, conn.(*clientConn).RemoteAddr(), nil
+			return conn, nil, conn.(*clientConn).RemoteAddr(), nil
 		},
 	})
 	if err != nil {
@@ -1236,5 +1236,47 @@ func TestPathMTUOptions(t *testing.T) {
 	}
 	if _, err = client.WriteTo(make([]byte, 1369), remote); !errors.Is(err, syscall.EMSGSIZE) {
 		t.Fatalf("expected EMSGSIZE, got %v", err)
+	}
+}
+
+//nolint:paralleltest // raw socket tests share process-wide port state
+func TestEstablishWithoutPayload(t *testing.T) {
+	requireRoot(t)
+	serverPort := pickFreePort(t)
+	listener, err := Listen(ListenOptions{
+		ListenAddr: netip.MustParseAddr("127.0.0.1"),
+		Port:       serverPort,
+	})
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer listener.Close()
+	listener.(*Listener).ignoreReset.Store(true)
+
+	client, err := Dial(context.Background(), ClientOptions{
+		Server:        netip.MustParseAddrPort("127.0.0.1:" + strconv.Itoa(int(serverPort))),
+		Local:         netip.MustParseAddr("127.0.0.1"),
+		SourcePortMin: 20261,
+		SourcePortMax: 20261,
+	})
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer client.Close()
+	client.(*clientConn).ignoreReset.Store(true)
+	if err = Establish(client); err != nil {
+		t.Fatalf("establish: %v", err)
+	}
+	if _, err = listener.WriteTo([]byte("server first"), client.LocalAddr()); err != nil {
+		t.Fatalf("server write after establish: %v", err)
+	}
+	buffer := make([]byte, 2048)
+	_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
+	n, _, err := client.ReadFrom(buffer)
+	if err != nil {
+		t.Fatalf("client read: %v", err)
+	}
+	if string(buffer[:n]) != "server first" {
+		t.Fatalf("client got %q", buffer[:n])
 	}
 }

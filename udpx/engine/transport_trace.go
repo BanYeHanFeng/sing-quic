@@ -67,6 +67,18 @@ func attachConnectionTracer(socket net.PacketConn, remote net.Addr, initiator bo
 	return detach
 }
 
+func attachPathTracer(path *Path, remote net.Addr, initiator bool, tracer udpio.Tracer) func() {
+	detachSend := attachConnectionTracer(path.Send.socket, remote, initiator, tracer)
+	detachOther := func() {}
+	if path.Recv.socket != nil && !sameSocket(path.Recv.socket, path.Send.socket) {
+		detachOther = attachConnectionTracer(path.Recv.socket, remote, initiator, tracer)
+	}
+	return func() {
+		detachSend()
+		detachOther()
+	}
+}
+
 func attachListenerTracer(socket net.PacketConn, tracer udpio.Tracer) func() {
 	if tracer == nil {
 		return func() {}

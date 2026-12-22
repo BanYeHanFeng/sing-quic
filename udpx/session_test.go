@@ -147,7 +147,7 @@ func startTestService(t *testing.T, handler ServiceHandler, traceDir string) (*S
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = service.Start(listenerConn); err != nil {
+	if err = service.Start(listenerConn, nil); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
@@ -842,7 +842,7 @@ func TestClientRehandshakesAfterServerForgetsSession(t *testing.T) {
 			t.Fatal(err)
 		}
 		service.UpdateUsers([]UserEntry[int]{{User: 0, Password: "password"}})
-		if err = service.Start(socket); err != nil {
+		if err = service.Start(socket, nil); err != nil {
 			t.Fatal(err)
 		}
 		return service

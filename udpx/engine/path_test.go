@@ -116,7 +116,7 @@ func TestPathSwitchResetsRecoveryAndInheritsMTU(t *testing.T) {
 		t.Fatalf("built %d packets for the path switch test", len(packets))
 	}
 	moved := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4444}
-	if err := c.applySetPath(newMockPacketConn(nil, nil), moved, false, now); err != nil {
+	if err := c.applySetPath(newMockPacketConn(nil, nil), nil, moved, false, now); err != nil {
 		t.Fatal(err)
 	}
 	if c.inFlight.len() != 0 {
@@ -230,7 +230,7 @@ func TestPathSwitchValidatesNewPath(t *testing.T) {
 	testLeakCheck(t)
 	pair := setupPair(t, setupOptions{clientConfig: Config{MTU: minMTU}})
 	migrated := listenUDP(t)
-	if err := pair.client.SetPath(migrated, pair.serverAddr); err != nil {
+	if err := pair.client.SetPath(migrated, nil, pair.serverAddr); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, 3*time.Second, func() bool {
@@ -260,9 +260,9 @@ func TestSilentPathRecoversThroughNewPath(t *testing.T) {
 		clientConfig: Config{IdleTimeout: 4 * time.Second},
 		clientDeps: Dependencies{
 			Clock: clientClock,
-			NewPath: func() (net.PacketConn, net.Addr, error) {
+			NewPath: func() (net.PacketConn, net.PacketConn, net.Addr, error) {
 				newPathCalls.Add(1)
-				return path2, serverAddr, nil
+				return path2, nil, serverAddr, nil
 			},
 		},
 	})
@@ -272,7 +272,7 @@ func TestSilentPathRecoversThroughNewPath(t *testing.T) {
 	silent.setWriteFn(func(packets []udpio.Packet) (int, error) {
 		return len(packets), nil
 	})
-	if err := pair.client.SetPath(silent, pair.serverAddr); err != nil {
+	if err := pair.client.SetPath(silent, nil, pair.serverAddr); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, 2*time.Second, func() bool {
@@ -322,9 +322,9 @@ func TestSilentPathClosesSessionAfterRecoveryLimit(t *testing.T) {
 		clientConfig: Config{IdleTimeout: 30 * time.Second},
 		clientDeps: Dependencies{
 			Clock: clientClock,
-			NewPath: func() (net.PacketConn, net.Addr, error) {
+			NewPath: func() (net.PacketConn, net.PacketConn, net.Addr, error) {
 				newPathCalls.Add(1)
-				return newMockPacketConn(nil, serverAddr), serverAddr, nil
+				return newMockPacketConn(nil, serverAddr), nil, serverAddr, nil
 			},
 		},
 	})
@@ -335,7 +335,7 @@ func TestSilentPathClosesSessionAfterRecoveryLimit(t *testing.T) {
 	silent.setWriteFn(func(packets []udpio.Packet) (int, error) {
 		return len(packets), nil
 	})
-	if err := pair.client.SetPath(silent, pair.serverAddr); err != nil {
+	if err := pair.client.SetPath(silent, nil, pair.serverAddr); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, 2*time.Second, func() bool {
@@ -366,8 +366,8 @@ func TestSilentPathClosesSessionAfterRecoveryLimit(t *testing.T) {
 }
 
 func TestPathRecoveryLimitResetsOnReceivedPacket(t *testing.T) {
-	unit := newRecoveryUnit(t, Dependencies{NewPath: func() (net.PacketConn, net.Addr, error) {
-		return newMockPacketConn(nil, nil), nil, nil
+	unit := newRecoveryUnit(t, Dependencies{NewPath: func() (net.PacketConn, net.PacketConn, net.Addr, error) {
+		return newMockPacketConn(nil, nil), nil, nil, nil
 	}}, Config{})
 	c := unit.conn
 	now := time.Unix(1700000000, 0)
@@ -523,7 +523,7 @@ func setupSocketPair(t *testing.T, serverSocket, clientSocket net.PacketConn, re
 	credential := handshake.NewCredential("udpx engine address family test")
 	streams := make(chan *Stream, 4)
 	created := make(chan *Conn, 1)
-	listener, err := Listen(serverSocket, handshake.NewMemoryVerifier(credential), Config{}, Dependencies{
+	listener, err := Listen(serverSocket, nil, handshake.NewMemoryVerifier(credential), Config{}, Dependencies{
 		NewHandler: func(conn *Conn) Handler {
 			handler := newTestHandler()
 			handler.onStream = func(_ *Conn, stream *Stream) {
@@ -538,7 +538,7 @@ func setupSocketPair(t *testing.T, serverSocket, clientSocket net.PacketConn, re
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	client, err := Dial(ctx, clientSocket, remote, credential, Config{}, Dependencies{
+	client, err := Dial(ctx, clientSocket, nil, remote, credential, Config{}, Dependencies{
 		NewHandler: func(*Conn) Handler {
 			return newTestHandler()
 		},
@@ -670,7 +670,7 @@ func TestStalePathWriteResultIsIgnored(t *testing.T) {
 	batch := writeBatch{path: oldPath, packets: builder.packets, sent: builder.metas}
 	c.writeBusy = true
 	moved := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5555}
-	if err := c.applySetPath(newMockPacketConn(nil, nil), moved, false, now); err != nil {
+	if err := c.applySetPath(newMockPacketConn(nil, nil), nil, moved, false, now); err != nil {
 		t.Fatal(err)
 	}
 	stream.mu.Lock()
@@ -714,7 +714,7 @@ func TestSharedSocketIsNotClosedOnPathSwitch(t *testing.T) {
 	testLeakCheck(t)
 	pair := setupPair(t, setupOptions{clientConfig: Config{MTU: minMTU}})
 	mock := newMockPacketConn(nil, nil)
-	if err := pair.server.SetPath(mock, pair.clientSocket.LocalAddr()); err != nil {
+	if err := pair.server.SetPath(mock, nil, pair.clientSocket.LocalAddr()); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, 2*time.Second, func() bool {
@@ -729,4 +729,56 @@ func TestSharedSocketIsNotClosedOnPathSwitch(t *testing.T) {
 	waitFor(t, 2*time.Second, func() bool {
 		return len(mock.written()) >= 1
 	}, "the new server path did not send packets")
+}
+
+func TestSplitPathEndpoints(t *testing.T) {
+	sendSocket := newMockPacketConn(nil, nil)
+	recvSocket := newMockPacketConn(nil, nil)
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 2000}
+	path := buildPath(sendSocket, recvSocket, remote, initialPathGeneration, true)
+	if sameSocket(path.Send.socket, path.Recv.socket) {
+		t.Fatal("split path shared one endpoint")
+	}
+	if path.Send.io == path.Recv.io {
+		t.Fatal("split path shared one transport")
+	}
+	if !sameAddr(path.Send.socket.LocalAddr(), sendSocket.localAddr) && path.Send.socket.LocalAddr() != nil {
+		t.Fatal("send endpoint mismatch")
+	}
+	path.closeOwnedSockets()
+	if !sendSocket.isClosed() || !recvSocket.isClosed() {
+		t.Fatal("split path did not close both endpoints")
+	}
+}
+
+func TestSplitPathMigrationClosesOldEndpoints(t *testing.T) {
+	unit := newRecoveryUnit(t, Dependencies{}, Config{})
+	c := unit.conn
+	now := time.Unix(1700000000, 0)
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 2000}
+	firstSend := newMockPacketConn(nil, nil)
+	firstRecv := newMockPacketConn(nil, nil)
+	if err := c.applySetPath(firstSend, firstRecv, remote, true, now); err != nil {
+		t.Fatal(err)
+	}
+	if !sameSocket(c.path.Load().Send.socket, firstSend) || !sameSocket(c.path.Load().Recv.socket, firstRecv) {
+		t.Fatal("split endpoints were not applied")
+	}
+	secondSend := newMockPacketConn(nil, nil)
+	secondRecv := newMockPacketConn(nil, nil)
+	moved := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3000}
+	if err := c.applySetPath(secondSend, secondRecv, moved, true, now); err != nil {
+		t.Fatal(err)
+	}
+	if !sameSocket(c.path.Load().Send.socket, secondSend) || !sameSocket(c.path.Load().Recv.socket, secondRecv) {
+		t.Fatal("split endpoints were not migrated")
+	}
+	if !firstSend.isClosed() || !firstRecv.isClosed() {
+		t.Fatal("previous split endpoints were not closed")
+	}
+	if secondSend.isClosed() || secondRecv.isClosed() {
+		t.Fatal("new split endpoints were closed")
+	}
+	secondSend.Close()
+	secondRecv.Close()
 }

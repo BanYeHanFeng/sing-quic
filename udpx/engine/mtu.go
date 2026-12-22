@@ -329,7 +329,7 @@ func (c *Conn) mtuLimit() int {
 	if path == nil {
 		return udpio.DefaultPayloadLimit(nil)
 	}
-	return udpio.PayloadLimit(path.IO, path.Remote)
+	return udpio.PayloadLimit(path.Send.io, path.Remote)
 }
 
 func (c *Conn) initMTU(remote net.Addr) {

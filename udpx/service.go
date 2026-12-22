@@ -111,10 +111,13 @@ func (s *Service[U]) lookup(keyID [handshake.KeyIDLen]byte) (userRecord[U], bool
 	return entry, loaded
 }
 
-func (s *Service[U]) Start(conn net.PacketConn) error {
+// Start serves sessions received on recvSocket and sends replies over
+// sendSocket. When sendSocket is nil the receive socket is used for both
+// directions.
+func (s *Service[U]) Start(recvSocket net.PacketConn, sendSocket net.PacketConn) error {
 	deps := s.deps
 	deps.NewHandler = s.newHandler()
-	listener, err := engine.Listen(conn, s, s.config, deps)
+	listener, err := engine.Listen(recvSocket, sendSocket, s, s.config, deps)
 	if err != nil {
 		return err
 	}

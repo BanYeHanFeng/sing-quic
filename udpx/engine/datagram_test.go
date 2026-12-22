@@ -277,7 +277,7 @@ func TestDatagramLossDoesNotRetransmit(t *testing.T) {
 	mock.setWriteFn(func(packets []udpio.Packet) (int, error) {
 		return len(packets), nil
 	})
-	if err := pair.client.SetPath(mock, pair.serverAddr); err != nil {
+	if err := pair.client.SetPath(mock, nil, pair.serverAddr); err != nil {
 		t.Fatal(err)
 	}
 	if err := pair.client.SendDatagram(datagramPayload(6000)); err != nil {
@@ -700,7 +700,7 @@ func newDatagramUnitConn(t *testing.T, handler Handler) *datagramUnitConn {
 	if handler == nil {
 		handler = newTestHandler()
 	}
-	conn := newConn(socket, udpio.New(socket), result, socket.remoteAddr, Config{}, Dependencies{}, true, true, nil)
+	conn := newConn(buildPath(socket, nil, socket.remoteAddr, initialPathGeneration, true), result, Config{}, Dependencies{}, true, nil)
 	conn.handler = handler
 	conn.start()
 	t.Cleanup(func() {

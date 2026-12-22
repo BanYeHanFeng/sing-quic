@@ -26,3 +26,7 @@ func DefaultSourcePortRange() (uint16, uint16) {
 }
 
 func IgnoreReset(net.PacketConn, bool) {}
+
+func Establish(net.PacketConn) error {
+	return ErrUnsupported
+}

@@ -229,7 +229,7 @@ func TestListenerDuplicateHelloIsIgnored(t *testing.T) {
 		createdCh <- serverCreated{conn: conn, handler: handler}
 		return handler
 	}}
-	listener, err := Listen(serverSocket, handshake.NewMemoryVerifier(credential), Config{}, deps)
+	listener, err := Listen(serverSocket, nil, handshake.NewMemoryVerifier(credential), Config{}, deps)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -288,7 +288,7 @@ func TestMultipleConnectionsShareListenerSocket(t *testing.T) {
 	}}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	second, err := Dial(ctx, secondSocket, pair.serverAddr, credential, Config{}, secondDeps)
+	second, err := Dial(ctx, secondSocket, nil, pair.serverAddr, credential, Config{}, secondDeps)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -354,7 +354,7 @@ func TestSetPathSwitchesSocketAndDropsOldGeneration(t *testing.T) {
 	pair := setupPair(t, setupOptions{})
 	oldSocket := pair.clientSocket
 	mock := newMockPacketConn(pair.clientSocket.LocalAddr(), pair.serverAddr)
-	if err := pair.client.SetPath(mock, pair.serverAddr); err != nil {
+	if err := pair.client.SetPath(mock, nil, pair.serverAddr); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, 2*time.Second, func() bool {
@@ -389,7 +389,7 @@ func TestSetPathSwitchesSocketAndDropsOldGeneration(t *testing.T) {
 		return pair.client.Stats().LateHandshake >= 1
 	}, "late handshake frame on the new path was not dropped")
 	newRemote := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 65500}
-	if err := pair.client.SetPath(nil, newRemote); err != nil {
+	if err := pair.client.SetPath(nil, nil, newRemote); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, 2*time.Second, func() bool {
@@ -423,7 +423,7 @@ func TestWriteFailureMessageTooLongReducesMTU(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := pair.client.SetPath(mock, pair.serverAddr); err != nil {
+	if err := pair.client.SetPath(mock, nil, pair.serverAddr); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = stream.Write(testStreamPayload(16 * 1024)); err != nil {
@@ -464,7 +464,7 @@ func TestPartialWriteRequeuesUnsentPackets(t *testing.T) {
 		}
 		return len(packets), nil
 	})
-	if err := pair.client.SetPath(mock, pair.serverAddr); err != nil {
+	if err := pair.client.SetPath(mock, nil, pair.serverAddr); err != nil {
 		t.Fatal(err)
 	}
 	if err := pair.client.Ping(); err != nil {
@@ -499,16 +499,16 @@ func TestPathFailureRecoversThroughNewPath(t *testing.T) {
 	var serverAddr net.Addr
 	pair := setupPair(t, setupOptions{
 		clientDeps: Dependencies{
-			NewPath: func() (net.PacketConn, net.Addr, error) {
+			NewPath: func() (net.PacketConn, net.PacketConn, net.Addr, error) {
 				newPathCalls.Add(1)
-				return path2, serverAddr, nil
+				return path2, nil, serverAddr, nil
 			},
 		},
 	})
 	serverAddr = pair.serverAddr
 	path1.remoteAddr = pair.serverAddr
 	path2.remoteAddr = pair.serverAddr
-	if err := pair.client.SetPath(path1, pair.serverAddr); err != nil {
+	if err := pair.client.SetPath(path1, nil, pair.serverAddr); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, 2*time.Second, func() bool {
@@ -552,14 +552,14 @@ func TestPathFailureWithoutNewPathClosesConnection(t *testing.T) {
 	var newPathCalls atomic.Int32
 	pair := setupPair(t, setupOptions{
 		clientDeps: Dependencies{
-			NewPath: func() (net.PacketConn, net.Addr, error) {
+			NewPath: func() (net.PacketConn, net.PacketConn, net.Addr, error) {
 				newPathCalls.Add(1)
-				return nil, nil, errors.New("no alternative path")
+				return nil, nil, nil, errors.New("no alternative path")
 			},
 		},
 	})
 	path1.remoteAddr = pair.serverAddr
-	if err := pair.client.SetPath(path1, pair.serverAddr); err != nil {
+	if err := pair.client.SetPath(path1, nil, pair.serverAddr); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, 2*time.Second, func() bool {
@@ -589,7 +589,7 @@ func TestPathFailureWithoutNewPathKeepsServerConnection(t *testing.T) {
 	path.setWriteFn(func([]udpio.Packet) (int, error) {
 		return 0, syscall.ENETUNREACH
 	})
-	if err := pair.server.SetPath(path, pair.clientSocket.LocalAddr()); err != nil {
+	if err := pair.server.SetPath(path, nil, pair.clientSocket.LocalAddr()); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, 2*time.Second, func() bool {
@@ -606,6 +606,53 @@ func TestPathFailureWithoutNewPathKeepsServerConnection(t *testing.T) {
 	}
 }
 
+func TestWriteFailurePausesSendPath(t *testing.T) {
+	testLeakCheck(t)
+	serverClock, serverVirtual := newVirtualClock()
+	pair := setupPair(t, setupOptions{
+		serverDeps: Dependencies{Clock: serverClock},
+	})
+	path := newMockPacketConn(nil, nil)
+	path.remoteAddr = pair.clientSocket.LocalAddr()
+	var failing atomic.Bool
+	failing.Store(true)
+	path.setWriteFn(func(packets []udpio.Packet) (int, error) {
+		if failing.Load() {
+			return 0, syscall.ENETUNREACH
+		}
+		return len(packets), nil
+	})
+	if err := pair.server.SetPath(path, nil, pair.clientSocket.LocalAddr()); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 2*time.Second, func() bool {
+		return pair.server.Stats().PathSwitches == 1
+	}, "server path switch was not applied")
+	if err := pair.server.Ping(); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 2*time.Second, func() bool {
+		return pair.server.Stats().WriteErrors >= 1
+	}, "server write error was not recorded")
+	for range 100 {
+		serverVirtual.Advance(50 * time.Millisecond)
+		time.Sleep(2 * time.Millisecond)
+	}
+	if calls := path.writeCalls.Load(); calls > 16 {
+		t.Fatalf("blocked path wrote %d times in 5s", calls)
+	}
+	batches := pair.server.Stats().WriteBatches
+	failing.Store(false)
+	for range 40 {
+		serverVirtual.Advance(100 * time.Millisecond)
+		time.Sleep(2 * time.Millisecond)
+		if pair.server.Stats().WriteBatches > batches {
+			return
+		}
+	}
+	t.Fatal("the paused path did not resume after recovery")
+}
+
 func TestReadErrorRecoversThroughNewPath(t *testing.T) {
 	testLeakCheck(t)
 	path1 := newMockPacketConn(nil, nil)
@@ -614,16 +661,16 @@ func TestReadErrorRecoversThroughNewPath(t *testing.T) {
 	var serverAddr net.Addr
 	pair := setupPair(t, setupOptions{
 		clientDeps: Dependencies{
-			NewPath: func() (net.PacketConn, net.Addr, error) {
+			NewPath: func() (net.PacketConn, net.PacketConn, net.Addr, error) {
 				newPathCalls.Add(1)
-				return path2, serverAddr, nil
+				return path2, nil, serverAddr, nil
 			},
 		},
 	})
 	serverAddr = pair.serverAddr
 	path1.remoteAddr = pair.serverAddr
 	path2.remoteAddr = pair.serverAddr
-	if err := pair.client.SetPath(path1, pair.serverAddr); err != nil {
+	if err := pair.client.SetPath(path1, nil, pair.serverAddr); err != nil {
 		t.Fatal(err)
 	}
 	path1.failRead(udpio.ErrStreamClosed)
@@ -654,12 +701,12 @@ func TestRepathDebouncesAndAppliesNewPath(t *testing.T) {
 	pair := setupPair(t, setupOptions{
 		clientDeps: Dependencies{
 			Clock: clientClock,
-			NewPath: func() (net.PacketConn, net.Addr, error) {
+			NewPath: func() (net.PacketConn, net.PacketConn, net.Addr, error) {
 				newPathCalls.Add(1)
 				if !allowNewPath.Load() {
-					return nil, nil, errors.New("no path yet")
+					return nil, nil, nil, errors.New("no path yet")
 				}
-				return path2, serverAddr, nil
+				return path2, nil, serverAddr, nil
 			},
 		},
 	})
@@ -725,7 +772,7 @@ func TestClosedConnectionRejectsRequests(t *testing.T) {
 	if err := pair.client.Ping(); err == nil {
 		t.Fatal("Ping succeeded on a closed connection")
 	}
-	if err := pair.client.SetPath(newMockPacketConn(nil, nil), pair.serverAddr); err == nil {
+	if err := pair.client.SetPath(newMockPacketConn(nil, nil), nil, pair.serverAddr); err == nil {
 		t.Fatal("SetPath succeeded on a closed connection")
 	}
 	pair.client.Repath()
@@ -747,7 +794,7 @@ func TestCloseWriteTimeoutFinishesDuringStalledWrite(t *testing.T) {
 		<-mock.closedCh
 		return 0, net.ErrClosed
 	})
-	if err := pair.client.SetPath(mock, pair.serverAddr); err != nil {
+	if err := pair.client.SetPath(mock, nil, pair.serverAddr); err != nil {
 		t.Fatal(err)
 	}
 	if err := pair.client.CloseWithError(net.ErrClosed); err != nil {
@@ -855,7 +902,7 @@ func TestListenerHandlerRefusalDoesNotCreateConnection(t *testing.T) {
 	credential := handshake.NewCredential("refused password")
 	serverSocket := listenUDP(t)
 	var handlerCalls atomic.Int32
-	listener, err := Listen(serverSocket, handshake.NewMemoryVerifier(credential), Config{}, Dependencies{
+	listener, err := Listen(serverSocket, nil, handshake.NewMemoryVerifier(credential), Config{}, Dependencies{
 		NewHandler: func(*Conn) Handler {
 			handlerCalls.Add(1)
 			return nil
@@ -871,7 +918,7 @@ func TestListenerHandlerRefusalDoesNotCreateConnection(t *testing.T) {
 	clientSocket := listenUDP(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
-	_, err = Dial(ctx, clientSocket, listener.LocalAddr(), credential, Config{}, Dependencies{
+	_, err = Dial(ctx, clientSocket, nil, listener.LocalAddr(), credential, Config{}, Dependencies{
 		NewHandler: func(conn *Conn) Handler {
 			return newTestHandler()
 		},

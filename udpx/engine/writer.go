@@ -19,6 +19,7 @@ type sentMeta struct {
 
 type writeBatch struct {
 	path    *Path
+	io      udpio.Conn
 	packets []udpio.Packet
 	sent    []sentMeta
 }
@@ -36,7 +37,7 @@ func (c *Conn) writerLoop() {
 		if !ok {
 			return
 		}
-		written, err := batch.path.IO.WritePackets(batch.packets)
+		written, err := batch.io.WritePackets(batch.packets)
 		result := writeResult{batch: batch, written: written, err: err}
 		select {
 		case c.writeResult <- result:

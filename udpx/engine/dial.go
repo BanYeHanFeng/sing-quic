@@ -8,14 +8,21 @@ import (
 
 	"github.com/sagernet/sing-quic/udpx/handshake"
 	"github.com/sagernet/sing-quic/udpx/internal/trace"
-	"github.com/sagernet/sing-quic/udpx/udpio"
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
 const handshakeBufferSize = 4096
 
-func Dial(ctx context.Context, socket net.PacketConn, remote net.Addr, credential handshake.Credential, config Config, deps Dependencies) (*Conn, error) {
-	if socket == nil {
+// Dial opens a session over the given transports. When recvSocket is nil the
+// send socket is used for both directions.
+func Dial(ctx context.Context, sendSocket net.PacketConn, recvSocket net.PacketConn, remote net.Addr, credential handshake.Credential, config Config, deps Dependencies) (*Conn, error) {
+	if sendSocket == nil {
+		sendSocket = recvSocket
+	}
+	if recvSocket == nil {
+		recvSocket = sendSocket
+	}
+	if sendSocket == nil {
 		return nil, E.New("missing socket")
 	}
 	if remote == nil {
@@ -34,10 +41,11 @@ func Dial(ctx context.Context, socket net.PacketConn, remote net.Addr, credentia
 		return nil, err
 	}
 	defer clientHandshake.Close()
+	initialPath := buildPath(sendSocket, recvSocket, remote, initialPathGeneration, true)
 	tracer := trace.New(deps.Trace, "client", cidHex(clientHandshake.LocalID()), deps.Logger)
 	detachTracer := func() {}
 	if tracer != nil {
-		detachTracer = attachConnectionTracer(socket, remote, true, tracer)
+		detachTracer = attachPathTracer(initialPath, remote, true, tracer)
 	}
 	if tracer != nil {
 		tracer.Record("udpx:handshake_started", trace.HandshakeEvent{
@@ -45,7 +53,7 @@ func Dial(ctx context.Context, socket net.PacketConn, remote net.Addr, credentia
 			LocalID: cidHex(clientHandshake.LocalID()),
 		})
 	}
-	result, pending, err := runClientHandshake(ctx, socket, remote, clientHandshake, tracer)
+	result, pending, err := runClientHandshake(ctx, recvSocket, remote, clientHandshake, tracer)
 	if err != nil {
 		if tracer != nil {
 			tracer.Record("udpx:handshake_failed", trace.HandshakeFailed{Remote: remote.String(), Reason: err.Error()})
@@ -54,7 +62,7 @@ func Dial(ctx context.Context, socket net.PacketConn, remote net.Addr, credentia
 		tracer.Close()
 		return nil, err
 	}
-	c := newConn(socket, udpio.New(socket), result, remote, config, deps, true, true, tracer)
+	c := newConn(initialPath, result, config, deps, true, tracer)
 	handler := deps.NewHandler(c)
 	if handler == nil {
 		rejected := E.New("the handler rejected the connection")
@@ -67,14 +75,15 @@ func Dial(ctx context.Context, socket net.PacketConn, remote net.Addr, credentia
 			c.detachTracer = nil
 		}
 		tracer.Close()
-		_ = socket.Close()
+		initialPath.closeOwnedSockets()
 		return nil, rejected
 	}
 	c.handler = handler
 	path := c.path.Load()
+	updateRemote := !path.Split
 	batch := acquireInboundBatch()
 	for _, packet := range pending {
-		c.decodeInbound(batch, path, packet, remote, c.clock.Now())
+		c.decodeInbound(batch, path, packet, remote, c.clock.Now(), updateRemote)
 	}
 	if len(batch.packets) > 0 {
 		c.deliverInboundBatch(batch)
@@ -85,6 +94,10 @@ func Dial(ctx context.Context, socket net.PacketConn, remote net.Addr, credentia
 	return c, nil
 }
 
+// runClientHandshake exchanges the handshake on the receive transport of the
+// path. That socket is where the server sends replies, and the client's
+// handshake packets open the reverse transport mapping before the server
+// learns that address.
 func runClientHandshake(ctx context.Context, socket net.PacketConn, remote net.Addr, clientHandshake *handshake.ClientHandshake, tracer *trace.Recorder) (*handshake.Result, [][]byte, error) {
 	if err := socket.SetReadDeadline(time.Time{}); err != nil {
 		return nil, nil, E.Cause(err, "clear handshake read deadline")

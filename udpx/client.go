@@ -30,6 +30,12 @@ type ClientOptions struct {
 	Dialer        N.Dialer
 	ServerAddress M.Socksaddr
 	Password      string
+	// Uplink is the transport carrying client data to the server; Downlink is
+	// the transport carrying server data to the client. When both are equal a
+	// single socket is shared.
+	Uplink   TransportKind
+	Downlink TransportKind
+	FakeTCP  *FakeTCPOptions
 	TransportOptions
 }
 
@@ -42,6 +48,8 @@ type Client struct {
 	config     engine.Config
 	deps       engine.Dependencies
 	logger     logger.Logger
+	uplink     TransportKind
+	downlink   TransportKind
 	fakeTCP    *FakeTCPOptions
 	access     sync.Mutex
 	session    *session
@@ -66,6 +74,21 @@ func NewClient(options ClientOptions) (*Client, error) {
 	if options.Password == "" {
 		return nil, E.New("missing password")
 	}
+	if options.Uplink != TransportUDP && options.Uplink != TransportFakeTCP {
+		return nil, E.New("invalid uplink transport ", options.Uplink)
+	}
+	if options.Downlink != TransportUDP && options.Downlink != TransportFakeTCP {
+		return nil, E.New("invalid downlink transport ", options.Downlink)
+	}
+	fakeTCP := options.FakeTCP
+	if options.Uplink == TransportFakeTCP || options.Downlink == TransportFakeTCP {
+		if fakeTCP == nil {
+			fakeTCP = &FakeTCPOptions{}
+		}
+		if (fakeTCP.SourcePortMin == 0) != (fakeTCP.SourcePortMax == 0) || fakeTCP.SourcePortMin > fakeTCP.SourcePortMax {
+			return nil, E.New("invalid fake TCP source port range ", fakeTCP.SourcePortMin, "-", fakeTCP.SourcePortMax)
+		}
+	}
 	credential := handshake.NewCredential(options.Password)
 	return &Client{
 		ctx:        options.Context,
@@ -76,7 +99,9 @@ func NewClient(options ClientOptions) (*Client, error) {
 		config:     options.engineConfig(),
 		deps:       options.engineDependencies(),
 		logger:     options.Logger,
-		fakeTCP:    options.FakeTCP,
+		uplink:     options.Uplink,
+		downlink:   options.Downlink,
+		fakeTCP:    fakeTCP,
 	}, nil
 }
 
@@ -113,62 +138,142 @@ func (c *Client) getSession(ctx context.Context) (*session, error) {
 	}
 }
 
-func (c *Client) dialTransport() (net.PacketConn, net.Addr, error) {
+func (c *Client) dialUDP() (net.Conn, error) {
+	return c.dialer.DialContext(c.ctx, "udp", c.serverAddr)
+}
+
+func (c *Client) fakeTCPSourcePortRange() (uint16, uint16) {
 	if c.fakeTCP == nil {
-		udpConn, err := c.dialer.DialContext(c.ctx, "udp", c.serverAddr)
-		if err != nil {
-			return nil, nil, err
-		}
-		return bindPacketConn(udpConn), udpConn.RemoteAddr(), nil
+		return 0, 0
 	}
-	routeConn, err := c.dialer.DialContext(c.ctx, "udp", c.serverAddr)
-	if err != nil {
-		return nil, nil, err
+	minPort, maxPort := c.fakeTCP.SourcePortMin, c.fakeTCP.SourcePortMax
+	if minPort == 0 && maxPort == 0 {
+		return faketcp.DefaultSourcePortRange()
 	}
-	route, routeErr := faketcp.RouteFromConn(routeConn)
-	_ = routeConn.Close()
-	if routeErr != nil {
-		return nil, nil, E.Cause(routeErr, "resolve fake TCP route")
-	}
+	return minPort, maxPort
+}
+
+func (c *Client) dialFakeTCP(route faketcp.Route) (net.PacketConn, error) {
+	minPort, maxPort := c.fakeTCPSourcePortRange()
 	packetConn, err := faketcp.Dial(c.ctx, faketcp.ClientOptions{
 		Server:        route.Server,
 		Local:         route.Local.Addr(),
 		BindInterface: route.BindInterface,
 		RoutingMark:   route.RoutingMark,
-		SourcePortMin: c.fakeTCP.SourcePortMin,
-		SourcePortMax: c.fakeTCP.SourcePortMax,
+		SourcePortMin: minPort,
+		SourcePortMax: maxPort,
 		PathMTU:       route.PathMTU,
 		SynKey:        c.synKey[:],
 		Logger:        c.logger,
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	if c.fakeTCP.WrapSocket != nil {
+	if c.fakeTCP != nil && c.fakeTCP.WrapSocket != nil {
 		wrapped, wrapErr := c.fakeTCP.WrapSocket(packetConn)
 		if wrapErr != nil {
 			_ = packetConn.Close()
-			return nil, nil, wrapErr
+			return nil, wrapErr
 		}
 		packetConn = wrapped
+	}
+	return packetConn, nil
+}
+
+func (c *Client) resolveRoute() (faketcp.Route, error) {
+	routeConn, err := c.dialUDP()
+	if err != nil {
+		return faketcp.Route{}, err
+	}
+	route, routeErr := faketcp.RouteFromConn(routeConn)
+	_ = routeConn.Close()
+	if routeErr != nil {
+		return faketcp.Route{}, E.Cause(routeErr, "resolve fake TCP route")
+	}
+	return route, nil
+}
+
+func (c *Client) dialSameTransport() (net.PacketConn, net.PacketConn, net.Addr, error) {
+	if c.uplink == TransportUDP {
+		udpConn, err := c.dialUDP()
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		packetConn := bindPacketConn(udpConn)
+		return packetConn, packetConn, udpConn.RemoteAddr(), nil
+	}
+	route, err := c.resolveRoute()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	packetConn, err := c.dialFakeTCP(route)
+	if err != nil {
+		return nil, nil, nil, err
 	}
 	remote := &net.UDPAddr{
 		IP:   route.Server.Addr().AsSlice(),
 		Port: int(route.Server.Port()),
 	}
-	return packetConn, remote, nil
+	return packetConn, packetConn, remote, nil
+}
+
+// dialSplitTransport dials both transports separately: the uplink transport
+// sends client data, while the downlink transport carries the handshake and
+// everything the server sends back.
+func (c *Client) dialSplitTransport() (net.PacketConn, net.PacketConn, net.Addr, error) {
+	udpConn, err := c.dialUDP()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	route, routeErr := faketcp.RouteFromConn(udpConn)
+	if routeErr != nil {
+		_ = udpConn.Close()
+		return nil, nil, nil, E.Cause(routeErr, "resolve fake TCP route")
+	}
+	fakeConn, fakeErr := c.dialFakeTCP(route)
+	if fakeErr != nil {
+		_ = udpConn.Close()
+		return nil, nil, nil, fakeErr
+	}
+	if establishErr := faketcp.Establish(fakeConn); establishErr != nil {
+		_ = udpConn.Close()
+		_ = fakeConn.Close()
+		return nil, nil, nil, E.Cause(establishErr, "establish fake TCP")
+	}
+	udpPacketConn := bindPacketConn(udpConn)
+	remote := udpConn.RemoteAddr()
+	if c.uplink == TransportUDP {
+		return udpPacketConn, fakeConn, remote, nil
+	}
+	return fakeConn, udpPacketConn, remote, nil
+}
+
+func (c *Client) dialTransportPair() (net.PacketConn, net.PacketConn, net.Addr, error) {
+	if c.uplink == c.downlink {
+		return c.dialSameTransport()
+	}
+	return c.dialSplitTransport()
 }
 
 func (c *Client) transportName() string {
-	if c.fakeTCP != nil {
-		return "faketcp"
+	if c.uplink == c.downlink {
+		return c.uplink.String()
 	}
-	return "udp"
+	return c.uplink.String() + "/" + c.downlink.String()
+}
+
+func closeTransportPair(sendSocket net.PacketConn, recvSocket net.PacketConn) {
+	if sendSocket != nil {
+		_ = sendSocket.Close()
+	}
+	if recvSocket != nil && recvSocket != sendSocket {
+		_ = recvSocket.Close()
+	}
 }
 
 func (c *Client) dialSession(generation uint64) (*session, error) {
 	dialStart := time.Now()
-	udpConn, remote, err := c.dialTransport()
+	sendSocket, recvSocket, remote, err := c.dialTransportPair()
 	if err != nil {
 		c.logger.Error("udpx dial failed: stage=dial transport=", c.transportName(), " server=", c.serverAddr, " elapsed=", dialElapsed(dialStart), " error=", err)
 		return nil, err
@@ -180,9 +285,9 @@ func (c *Client) dialSession(generation uint64) (*session, error) {
 		return current
 	}
 	deps.NewPath = c.newPath
-	_, err = engine.Dial(c.ctx, udpConn, remote, c.credential, c.config, deps)
+	_, err = engine.Dial(c.ctx, sendSocket, recvSocket, remote, c.credential, c.config, deps)
 	if err != nil {
-		_ = udpConn.Close()
+		closeTransportPair(sendSocket, recvSocket)
 		c.logger.Error("udpx dial failed: stage=handshake transport=", c.transportName(), " server=", c.serverAddr, " remote=", remote, " elapsed=", dialElapsed(dialStart), " error=", err)
 		return nil, E.Cause(err, "open session")
 	}
@@ -286,12 +391,12 @@ func (c *Client) Reset() {
 	current.conn.Repath()
 }
 
-func (c *Client) newPath() (net.PacketConn, net.Addr, error) {
-	packetConn, remote, err := c.dialTransport()
+func (c *Client) newPath() (net.PacketConn, net.PacketConn, net.Addr, error) {
+	sendSocket, recvSocket, remote, err := c.dialTransportPair()
 	if err != nil {
-		return nil, nil, E.Cause(err, "dial transport")
+		return nil, nil, nil, E.Cause(err, "dial transport")
 	}
-	return packetConn, remote, nil
+	return sendSocket, recvSocket, remote, nil
 }
 
 func (c *Client) CloseWithError(err error) error {

@@ -126,11 +126,14 @@ func (c Config) withDefaults() Config {
 type TraceOptions = trace.Options
 
 type Dependencies struct {
-	Logger     logger.Logger
-	Clock      Clock
-	Trace      TraceOptions
-	MTUCache   *MTUCache
-	NewPath    func() (net.PacketConn, net.Addr, error)
+	Logger   logger.Logger
+	Clock    Clock
+	Trace    TraceOptions
+	MTUCache *MTUCache
+	// NewPath dials a replacement path, returning the send and receive
+	// transports and the peer address. The receive transport may be nil when
+	// both directions share one socket.
+	NewPath    func() (sendSocket net.PacketConn, recvSocket net.PacketConn, remote net.Addr, err error)
 	NewHandler func(conn *Conn) Handler
 }
 
@@ -261,6 +264,11 @@ type Conn struct {
 	closeSent                 bool
 	closeWriteAt              time.Time
 	writeBusy                 bool
+	pathBlocked               bool
+	pathRetryAt               time.Time
+	pathRetryAttempts         int
+	downlinkProbePending      bool
+	downlinkProbeAt           time.Time
 	recoveryAttemptAt         time.Time
 	armedAt                   time.Time
 	activeStreams             int
@@ -375,11 +383,12 @@ const (
 )
 
 type request struct {
-	kind   requestKind
-	socket net.PacketConn
-	remote net.Addr
-	waiter *openWaiter
-	result chan error
+	kind       requestKind
+	sendSocket net.PacketConn
+	recvSocket net.PacketConn
+	remote     net.Addr
+	waiter     *openWaiter
+	result     chan error
 }
 
 func (r request) respond(err error) {
@@ -407,7 +416,7 @@ type pendingFrame struct {
 	kind frameKind
 }
 
-func newConn(socket net.PacketConn, io udpio.Conn, result *handshake.Result, remote net.Addr, config Config, deps Dependencies, initiator bool, ownsSocket bool, tracer *trace.Recorder) *Conn {
+func newConn(path *Path, result *handshake.Result, config Config, deps Dependencies, initiator bool, tracer *trace.Recorder) *Conn {
 	config = config.withDefaults()
 	deps = deps.withDefaults()
 	ctx, cancel := context.WithCancelCause(context.Background())
@@ -438,24 +447,21 @@ func newConn(socket net.PacketConn, io udpio.Conn, result *handshake.Result, rem
 		writerDone:       make(chan struct{}),
 		writerAbort:      make(chan struct{}),
 	}
-	initialPath := &Path{
-		Socket:     socket,
-		IO:         io,
-		Remote:     remote,
-		Generation: initialPathGeneration,
-		OwnsSocket: ownsSocket,
-	}
+	remote := path.Remote
 	c.sendCipher.Store(result.Send)
 	c.recvCipher.Store(result.Recv)
 	c.initStreamTable()
 	c.datagramReassembler.reset()
-	c.path.Store(initialPath)
+	c.path.Store(path)
 	c.initMTU(remote)
 	mtu := c.MTU()
 	c.initRecovery(mtu)
 	c.lastHeard = c.clock.Now()
 	if period := c.keepAlivePeriod(); period > 0 {
 		c.keepAliveAt = c.lastHeard.Add(period)
+	}
+	if initiator && path.Split {
+		c.downlinkProbeAt = c.lastHeard.Add(c.downlinkProbeInterval())
 	}
 	role := "server"
 	groupID := result.PeerID
@@ -468,7 +474,7 @@ func newConn(socket net.PacketConn, io udpio.Conn, result *handshake.Result, rem
 	}
 	c.tracer = tracer
 	if c.tracer != nil {
-		c.detachTracer = attachConnectionTracer(socket, remote, initiator, c.tracer)
+		c.detachTracer = attachPathTracer(path, remote, initiator, c.tracer)
 	}
 	c.traceConnectionStarted(role, result, remote, mtu)
 	c.logDebug("connection up local=", c.logTag, " client=", initiator, " remote=", remote, " mtu=", mtu)
@@ -477,18 +483,24 @@ func newConn(socket net.PacketConn, io udpio.Conn, result *handshake.Result, rem
 
 func (c *Conn) start() {
 	go c.writerLoop()
-	if path := c.path.Load(); path != nil && path.OwnsSocket {
-		c.startReader(path)
+	if path := c.path.Load(); path != nil {
+		c.startReaders(path)
 	}
 	go c.run()
 }
 
 func (c *Conn) LocalAddr() net.Addr {
 	path := c.path.Load()
-	if path == nil || path.Socket == nil {
+	if path == nil {
 		return nil
 	}
-	return path.Socket.LocalAddr()
+	if path.Send.socket != nil {
+		return path.Send.socket.LocalAddr()
+	}
+	if path.Recv.socket != nil {
+		return path.Recv.socket.LocalAddr()
+	}
+	return nil
 }
 
 func (c *Conn) RemoteAddr() net.Addr {
@@ -662,11 +674,17 @@ func (c *Conn) Ping() error {
 	return c.postRequest(request{kind: requestPing})
 }
 
-func (c *Conn) SetPath(socket net.PacketConn, remote net.Addr) error {
-	if socket == nil && remote == nil {
+func (c *Conn) SetPath(sendSocket net.PacketConn, recvSocket net.PacketConn, remote net.Addr) error {
+	if sendSocket == nil {
+		sendSocket = recvSocket
+	}
+	if recvSocket == nil {
+		recvSocket = sendSocket
+	}
+	if sendSocket == nil && remote == nil {
 		return nil
 	}
-	return c.postRequest(request{kind: requestSetPath, socket: socket, remote: remote})
+	return c.postRequest(request{kind: requestSetPath, sendSocket: sendSocket, recvSocket: recvSocket, remote: remote})
 }
 
 func (c *Conn) postRequest(req request) error {
@@ -777,7 +795,17 @@ func (c *Conn) nextDeadline(now time.Time) time.Time {
 			consider(c.keepAliveAt)
 		}
 	}
+	if c.pathBlocked && now.Before(c.pathRetryAt) {
+		consider(c.pathRetryAt)
+	}
 	if !c.writeBusy {
+		if c.initiator && c.path.Load().Split && !c.pathSendBlocked(now) {
+			if c.downlinkProbePending {
+				consider(now)
+			} else if !c.downlinkProbeAt.IsZero() {
+				consider(c.downlinkProbeAt)
+			}
+		}
 		if deadline := c.rx.nextDeadline(); !deadline.IsZero() {
 			consider(deadline)
 		}
@@ -884,6 +912,13 @@ func (c *Conn) runTimers(now time.Time) {
 			c.beginClose(cause, notify, now)
 			return
 		}
+		if c.pathBlocked {
+			// The send path is unusable and cannot probe the peer, so a silent
+			// peer is given up on after one idle timeout.
+			cause, notify := c.decideClose(ErrProbeTimeout, false)
+			c.beginClose(cause, notify, now)
+			return
+		}
 		c.lastHeard = now
 	}
 	if period := c.keepAlivePeriod(); period > 0 {
@@ -959,10 +994,13 @@ func (c *Conn) stepClosing(now time.Time) {
 
 func (c *Conn) flush(now time.Time) {
 	path := c.path.Load()
-	if path == nil {
+	if path == nil || c.pathSendBlocked(now) {
 		return
 	}
 	c.pacingWakeAt = time.Time{}
+	if c.downlinkProbeDue(path, now) && c.sendDownlinkProbe(path, now) {
+		return
+	}
 	allowNewData := c.cc.CanSend(c.inFlight.bytes)
 	if pacingWait := c.cc.PacingWait(now); pacingWait > 0 {
 		allowNewData = false
@@ -1005,7 +1043,51 @@ func (c *Conn) flush(now time.Time) {
 		return
 	}
 	c.writeBusy = true
-	c.writeCh <- writeBatch{path: path, packets: builder.packets, sent: builder.metas}
+	c.writeCh <- writeBatch{path: path, io: path.Send.io, packets: builder.packets, sent: builder.metas}
+}
+
+// downlinkProbeDue reports whether a split client should register its receive
+// transport with the server: immediately after a path change, then periodically
+// to refresh the transport mapping.
+func (c *Conn) downlinkProbeDue(path *Path, now time.Time) bool {
+	if !c.initiator || !path.Split {
+		return false
+	}
+	if c.downlinkProbePending {
+		return true
+	}
+	return !c.downlinkProbeAt.IsZero() && !now.Before(c.downlinkProbeAt)
+}
+
+func (c *Conn) downlinkProbeInterval() time.Duration {
+	if period := c.keepAlivePeriod(); period > 0 {
+		return period
+	}
+	return c.config.IdleTimeout / 2
+}
+
+// sendDownlinkProbe sends an ack-eliciting probe over the receive transport.
+// Its source address is what the server records as this path's reply address.
+func (c *Conn) sendDownlinkProbe(path *Path, now time.Time) bool {
+	payload := wire.AppendPing(nil)
+	packetNumber := c.sendPN
+	packet, meta, err := c.sealPacket(path, packetNumber, payload)
+	if err != nil {
+		c.logDebug("build downlink probe: ", err)
+		c.downlinkProbePending = false
+		c.downlinkProbeAt = now.Add(c.downlinkProbeInterval())
+		return false
+	}
+	meta.trace = c.traceFrames(payload)
+	meta.ackEliciting = true
+	c.sendPN++
+	c.statsPingsSent.Add(1)
+	c.trackSentPacket(meta, now)
+	c.downlinkProbePending = false
+	c.downlinkProbeAt = now.Add(c.downlinkProbeInterval())
+	c.writeBusy = true
+	c.writeCh <- writeBatch{path: path, io: path.Recv.io, packets: []udpio.Packet{packet}, sent: []sentMeta{meta}}
+	return true
 }
 
 func (c *Conn) hasPendingSend() bool {
@@ -1111,7 +1193,7 @@ func (c *Conn) sendFrames(frames []pendingFrame) (sentPing bool, sentClose bool,
 		return sentPing, sentClose, false
 	}
 	c.writeBusy = true
-	c.writeCh <- writeBatch{path: path, packets: packets, sent: metas}
+	c.writeCh <- writeBatch{path: path, io: path.Send.io, packets: packets, sent: metas}
 	return sentPing, sentClose, true
 }
 
@@ -1173,6 +1255,7 @@ func (c *Conn) handleWriteResult(res writeResult, now time.Time) {
 	c.traceWriteResult(res.batch.sent, written, err)
 	if err == nil {
 		c.statsWriteBatches.Add(1)
+		c.unblockPath()
 		return
 	}
 	if stalePath {
@@ -1193,6 +1276,7 @@ func (c *Conn) handleWriteResult(res writeResult, now time.Time) {
 	}
 	if isPathFailure(err) {
 		if c.deps.NewPath == nil {
+			c.pausePath(now)
 			return
 		}
 		if !c.canRecoverPath() {
@@ -1205,10 +1289,41 @@ func (c *Conn) handleWriteResult(res writeResult, now time.Time) {
 		}
 	}
 	if errors.Is(err, io.ErrShortWrite) {
+		c.pausePath(now)
 		return
 	}
 	cause, notify := c.decideClose(err, false)
 	c.beginClose(cause, notify, now)
+}
+
+// pathSendBlocked reports whether the send path is paused after a write
+// failure and the retry deadline has not been reached yet. A retry attempt
+// unlocks the writer for that flush; the pause is lifted once a write
+// succeeds or the path changes.
+func (c *Conn) pathSendBlocked(now time.Time) bool {
+	if !c.pathBlocked {
+		return false
+	}
+	return now.Before(c.pathRetryAt)
+}
+
+func (c *Conn) pausePath(now time.Time) {
+	if !c.pathBlocked {
+		c.pathRetryAttempts = 0
+	}
+	c.pathBlocked = true
+	c.pathRetryAttempts++
+	backoff := pathRetryInitial << min(c.pathRetryAttempts-1, pathRetryMaxShift)
+	if backoff > pathRetryMax {
+		backoff = pathRetryMax
+	}
+	c.pathRetryAt = now.Add(backoff)
+}
+
+func (c *Conn) unblockPath() {
+	c.pathBlocked = false
+	c.pathRetryAt = time.Time{}
+	c.pathRetryAttempts = 0
 }
 
 func (c *Conn) handleReadError(ev readError, now time.Time) {
@@ -1247,7 +1362,7 @@ func (c *Conn) handleRequest(req request, now time.Time) {
 		c.pingPending = true
 		req.respond(nil)
 	case requestSetPath:
-		err := c.applySetPath(req.socket, req.remote, true, now)
+		err := c.applySetPath(req.sendSocket, req.recvSocket, req.remote, true, now)
 		req.respond(err)
 	case requestOpenStream:
 		c.handleOpenStreamRequest(req, now)
@@ -1450,7 +1565,7 @@ func (c *Conn) processPayload(traceFrames *[]trace.Frame, packet *inboundPacket,
 		c.handleProtocolError(fmt.Errorf("decode frames: %w", err), now)
 		return
 	}
-	if !sameAddr(c.path.Load().Remote, packet.source) {
+	if packet.updateRemote && !sameAddr(c.path.Load().Remote, packet.source) {
 		c.updateRemote(packet.source, now)
 	}
 	if closeFrame != nil {
@@ -1511,8 +1626,8 @@ func (c *Conn) finalize() {
 	c.controlRetransmit = nil
 	c.spurious = nil
 	path := c.path.Load()
-	if path != nil && path.OwnsSocket {
-		_ = path.Socket.Close()
+	if path != nil {
+		path.closeOwnedSockets()
 	}
 	close(c.writeCh)
 	close(c.writerAbort)

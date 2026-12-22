@@ -5,17 +5,19 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-quic/udpx/internal/trace"
+	"github.com/sagernet/sing-quic/udpx/udpio"
 	"github.com/sagernet/sing-quic/udpx/wire"
 )
 
 type inboundPacket struct {
-	raw        []byte
-	buffer     *packetBuffer
-	header     wire.ShortHeader
-	headerLen  int
-	source     net.Addr
-	generation uint64
-	arrival    time.Time
+	raw          []byte
+	buffer       *packetBuffer
+	header       wire.ShortHeader
+	headerLen    int
+	source       net.Addr
+	generation   uint64
+	arrival      time.Time
+	updateRemote bool
 }
 
 type readError struct {
@@ -23,16 +25,31 @@ type readError struct {
 	err        error
 }
 
-func (c *Conn) startReader(path *Path) {
-	c.readersWG.Add(1)
-	go c.readerLoop(path)
+// startReaders reads every transport a path owns. A path whose directions use
+// different sockets reads both of them: the receive transport carries control
+// traffic for the peer, and the send transport still receives stateless
+// session resets.
+func (c *Conn) startReaders(path *Path) {
+	if !path.OwnsSocket {
+		return
+	}
+	updateRemote := !path.Split
+	c.startReader(path, path.Send.io, updateRemote)
+	if path.Split {
+		c.startReader(path, path.Recv.io, false)
+	}
 }
 
-func (c *Conn) readerLoop(path *Path) {
+func (c *Conn) startReader(path *Path, io udpio.Conn, updateRemote bool) {
+	c.readersWG.Add(1)
+	go c.readerLoop(path, io, updateRemote)
+}
+
+func (c *Conn) readerLoop(path *Path, io udpio.Conn, updateRemote bool) {
 	defer c.readersWG.Done()
 	batch := acquireInboundBatch()
 	for {
-		packet, err := path.IO.ReadPacket()
+		packet, err := io.ReadPacket()
 		if err != nil {
 			releaseInboundBatch(batch)
 			if c.ctx.Err() != nil {
@@ -50,7 +67,7 @@ func (c *Conn) readerLoop(path *Path) {
 				c.deliverInboundBatch(batch)
 				batch = acquireInboundBatch()
 			}
-			c.decodeInbound(batch, path, datagram, packet.Addr, arrival)
+			c.decodeInbound(batch, path, datagram, packet.Addr, arrival, updateRemote)
 		})
 		packet.Release()
 		if len(batch.packets) == 0 {
@@ -61,7 +78,7 @@ func (c *Conn) readerLoop(path *Path) {
 	}
 }
 
-func (c *Conn) decodeInbound(batch *inboundBatch, path *Path, datagram []byte, source net.Addr, arrival time.Time) {
+func (c *Conn) decodeInbound(batch *inboundBatch, path *Path, datagram []byte, source net.Addr, arrival time.Time, updateRemote bool) {
 	if len(datagram) == 0 {
 		c.statsMalformed.Add(1)
 		c.tracePacketDropped(0, 0, "malformed")
@@ -90,13 +107,14 @@ func (c *Conn) decodeInbound(batch *inboundBatch, path *Path, datagram []byte, s
 	raw := buffer.data
 	copy(raw, datagram)
 	batch.packets = append(batch.packets, inboundPacket{
-		raw:        raw,
-		buffer:     buffer,
-		header:     header,
-		headerLen:  headerLen,
-		source:     source,
-		generation: path.Generation,
-		arrival:    arrival,
+		raw:          raw,
+		buffer:       buffer,
+		header:       header,
+		headerLen:    headerLen,
+		source:       source,
+		generation:   path.Generation,
+		arrival:      arrival,
+		updateRemote: updateRemote,
 	})
 }
 

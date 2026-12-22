@@ -320,8 +320,7 @@ func (c *Conn) trackSentPacket(meta sentMeta, now time.Time) {
 	}
 }
 
-func (c *Conn) requeueLostPacket(packet *sentPacket, trigger string) {
-	c.noteSpurious(packet.packetNumber, packet.ranges)
+func (c *Conn) requeuePacketContents(packet *sentPacket) {
 	requeued := false
 	for _, streamRange := range packet.ranges {
 		stream := c.streams[streamRange.streamID]
@@ -338,6 +337,11 @@ func (c *Conn) requeueLostPacket(packet *sentPacket, trigger string) {
 	if !requeued && packet.datagrams == 0 && !c.closing && !c.mtuProbeInFlight(packet.packetNumber) {
 		c.pingPending = true
 	}
+}
+
+func (c *Conn) requeueLostPacket(packet *sentPacket, trigger string) {
+	c.noteSpurious(packet.packetNumber, packet.ranges)
+	c.requeuePacketContents(packet)
 	c.tracePacketLost(packet.packetNumber, trigger, packet.size)
 }
 
@@ -368,12 +372,13 @@ func (c *Conn) collectRetransmitControls(b *packetBuilder) {
 	}
 }
 
+// requeueUnsent returns packets that were never written to their sender
+// queues. They are not losses: nothing left the host, so they are not counted
+// as lost, marked spurious, or reported to congestion control.
 func (c *Conn) requeueUnsent(metas []sentMeta, now time.Time) {
 	if len(metas) == 0 {
 		return
 	}
-	priorInFlight := c.inFlight.bytes
-	lostInfos := make([]congestion.LostPacketInfo, 0, len(metas))
 	for _, meta := range metas {
 		packet := c.inFlight.remove(meta.packetNumber)
 		if packet == nil {
@@ -382,18 +387,8 @@ func (c *Conn) requeueUnsent(metas []sentMeta, now time.Time) {
 			}
 			continue
 		}
-		c.statsPacketsLost.Add(1)
-		c.requeueLostPacket(packet, "write_failed")
-		lostInfos = append(lostInfos, congestion.LostPacketInfo{
-			SendState:    packet.sendState,
-			TimeSent:     packet.sentAt,
-			BytesLost:    congestion.ByteCount(packet.size),
-			PacketNumber: congestion.PacketNumber(packet.packetNumber),
-		})
+		c.requeuePacketContents(packet)
 		c.releaseSentPacket(packet)
-	}
-	if len(lostInfos) > 0 && c.cc != nil {
-		c.cc.OnCongestionEvent(priorInFlight, now, nil, lostInfos)
 	}
 	c.updateCongestionStats()
 }

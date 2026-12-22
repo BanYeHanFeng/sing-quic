@@ -160,6 +160,29 @@ func (c *clientConn) initialISN() uint32 {
 	return randomUint32()
 }
 
+// Establish performs the TCP handshake of a fake TCP connection without
+// sending payload, so a receive-only connection is usable by its peer.
+func Establish(conn net.PacketConn) error {
+	for range 8 {
+		if conn == nil {
+			return nil
+		}
+		if client, loaded := conn.(*clientConn); loaded {
+			return client.ensureEstablished()
+		}
+		provider, loaded := conn.(interface{ Upstream() any })
+		if !loaded {
+			return nil
+		}
+		next, loaded := provider.Upstream().(net.PacketConn)
+		if !loaded {
+			return nil
+		}
+		conn = next
+	}
+	return nil
+}
+
 func (c *clientConn) ensureEstablished() error {
 	c.mu.Lock()
 	switch c.state {

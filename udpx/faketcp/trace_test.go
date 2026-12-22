@@ -230,7 +230,7 @@ func TestUDPXTracingEndToEnd(t *testing.T) {
 	listenerConn.(*Listener).ignoreReset.Store(true)
 	credential := handshake.NewCredential("password")
 	serverHandler := newUDPXTestHandler()
-	udpxListener, err := engine.Listen(listenerConn, udpxTestVerifier{credential: credential}, engine.Config{}, engine.Dependencies{
+	udpxListener, err := engine.Listen(listenerConn, nil, udpxTestVerifier{credential: credential}, engine.Config{}, engine.Dependencies{
 		Trace:      engine.TraceOptions{Path: traceDir},
 		NewHandler: func(*engine.Conn) engine.Handler { return serverHandler },
 	})
@@ -248,7 +248,7 @@ func TestUDPXTracingEndToEnd(t *testing.T) {
 	}
 	fakeClient.(*clientConn).ignoreReset.Store(true)
 	clientHandler := newUDPXTestHandler()
-	client, err := engine.Dial(context.Background(), fakeClient, fakeClient.(*clientConn).RemoteAddr(), credential, engine.Config{}, engine.Dependencies{
+	client, err := engine.Dial(context.Background(), fakeClient, nil, fakeClient.(*clientConn).RemoteAddr(), credential, engine.Config{}, engine.Dependencies{
 		Trace:      engine.TraceOptions{Path: traceDir},
 		NewHandler: func(*engine.Conn) engine.Handler { return clientHandler },
 	})

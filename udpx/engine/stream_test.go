@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-quic/udpx/handshake"
-	"github.com/sagernet/sing-quic/udpx/udpio"
 	"github.com/sagernet/sing-quic/udpx/wire"
 )
 
@@ -819,6 +818,6 @@ func newUnitConn(t *testing.T, initiator bool) *Conn {
 		Recv:    recvCipher,
 	}
 	deps := Dependencies{}
-	conn := newConn(socket, udpio.New(socket), result, socket.remoteAddr, Config{}, deps, initiator, true, nil)
+	conn := newConn(buildPath(socket, nil, socket.remoteAddr, initialPathGeneration, true), result, Config{}, deps, initiator, nil)
 	return conn
 }
