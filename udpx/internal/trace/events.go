@@ -172,3 +172,14 @@ type StreamEvent struct {
 	StreamID uint64 `json:"stream_id"`
 	Reason   string `json:"reason,omitempty"`
 }
+
+type FECRecovered struct {
+	PacketNumber uint64 `json:"packet_number"`
+	Length       int    `json:"length"`
+}
+
+type FECState struct {
+	Loss  float64 `json:"loss"`
+	Alpha float64 `json:"alpha"`
+	Rate  float64 `json:"rate"`
+}

@@ -419,7 +419,7 @@ func newPacketBuilder(c *Conn, path *Path) *packetBuilder {
 	if capacity < 0 {
 		capacity = 0
 	}
-	return &packetBuilder{c: c, path: path, payload: make([]byte, 0, capacity), maxPackets: maxSendBatch}
+	return &packetBuilder{c: c, path: path, payload: make([]byte, 0, capacity), maxPackets: c.sendBatchLimit()}
 }
 
 func (c *Conn) resetBuilder(path *Path, now time.Time, allowNewData bool) *packetBuilder {
@@ -428,7 +428,7 @@ func (c *Conn) resetBuilder(path *Path, now time.Time, allowNewData bool) *packe
 	b.path = path
 	b.now = now
 	b.allowNewData = allowNewData
-	b.maxPackets = maxSendBatch
+	b.maxPackets = c.sendBatchLimit()
 	b.packets = b.packets[:0]
 	b.metas = b.metas[:0]
 	b.ranges = b.ranges[:0]

@@ -28,6 +28,7 @@ const (
 	readErrorQueueSize   = 64
 	writeResultQueueSize = 8
 	maxSendBatch         = 16
+	fecMaxSendBatch      = 4
 	maxControlReason     = 256
 	closeWriteTimeout    = time.Second
 )
@@ -1088,7 +1089,7 @@ func (c *Conn) flush(now time.Time) {
 	if len(c.datagramQueue) > 0 && allowNewData {
 		builder.maxPackets = 1
 		c.collectDatagramFrames(builder)
-		builder.maxPackets = maxSendBatch
+		builder.maxPackets = c.sendBatchLimit()
 	}
 	c.collectStreamFrames(builder, now)
 	if len(c.datagramQueue) > 0 && allowNewData {
@@ -1104,6 +1105,13 @@ func (c *Conn) flush(now time.Time) {
 	}
 	c.writeBusy = true
 	c.writeCh <- writeBatch{path: path, io: path.io, packets: builder.packets, sent: builder.metas}
+}
+
+func (c *Conn) sendBatchLimit() int {
+	if c.fec != nil {
+		return fecMaxSendBatch
+	}
+	return maxSendBatch
 }
 
 func (c *Conn) hasPendingSend() bool {
@@ -1630,8 +1638,12 @@ func (c *Conn) processFrames(traceFrames *[]trace.Frame, payload []byte, packetN
 				return ackEliciting, hasData, closeFrame, true
 			}
 			if c.fec != nil {
+				previous := c.fec.sender.alpha
 				c.fec.sender.onFeedback(float64(loss) / 65535)
 				c.statsFECFeedbacksReceived.Add(1)
+				if c.fec.sender.alpha != previous {
+					c.traceFECState(c.fec.sender.loss, c.fec.sender.alpha, c.fec.sender.rate)
+				}
 			}
 		default:
 			c.statsUnimplementedFrames.Add(1)

@@ -22,20 +22,20 @@ const (
 	fecLossMargin      = 4
 	fecLossMinSample   = 8
 	fecMinRate         = 30.0
-	fecWindowDuration  = 0.04
+	fecWindowDuration  = 0.06
 	fecMinWindow       = 8
 	fecMaxWindow       = 48
 	fecDataReserve     = 20
 	fecRateInterval    = 100 * time.Millisecond
-	fecTooLossyEnter   = 0.30
-	fecTooLossyExit    = 0.24
+	fecTooLossyEnter   = 0.35
+	fecTooLossyExit    = 0.27
 	fecLossDownMargin  = 0.01
 	fecStoreLossStart  = 0.015
 )
 
 var (
-	fecAlphaLevels  = [5]float64{0, 0.125, 0.25, 0.375, 0.5}
-	fecUpThresholds = [4]float64{0.03, 0.065, 0.115, 0.18}
+	fecAlphaLevels  = [4]float64{0, 0.25, 0.375, 0.5}
+	fecUpThresholds = [3]float64{0.03, 0.06, 0.12}
 	gfExp           [512]byte
 	gfLog           [256]byte
 	gfMulTable      [256][256]byte
@@ -817,6 +817,7 @@ func (c *Conn) handleRecoveredPayload(pn uint64, payload []byte, now time.Time) 
 	c.recvPN.Update(pn)
 	outOfOrder := c.rx.accept(pn, now)
 	c.statsFECRecovered.Add(1)
+	c.traceFECRecovered(pn, len(payload))
 	if c.fec != nil {
 		c.fec.receiver.onPacket(pn, now, true)
 	}

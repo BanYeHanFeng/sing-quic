@@ -244,3 +244,17 @@ func (c *Conn) traceStream(name string, streamID uint64, reason string) {
 	}
 	c.tracer.Record(name, trace.StreamEvent{StreamID: streamID, Reason: reason})
 }
+
+func (c *Conn) traceFECState(loss, alpha, rate float64) {
+	if c.tracer == nil {
+		return
+	}
+	c.tracer.Record("fec:state", trace.FECState{Loss: loss, Alpha: alpha, Rate: rate})
+}
+
+func (c *Conn) traceFECRecovered(packetNumber uint64, length int) {
+	if c.tracer == nil {
+		return
+	}
+	c.tracer.Record("fec:recovered", trace.FECRecovered{PacketNumber: packetNumber, Length: length})
+}

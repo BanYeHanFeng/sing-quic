@@ -22,6 +22,9 @@ type Frame struct {
 	MessageID     uint64      `json:"message_id,omitempty"`
 	Index         int         `json:"index,omitempty"`
 	Total         int         `json:"total,omitempty"`
+	RepairSeed    uint32      `json:"repair_seed,omitempty"`
+	RepairMask    uint64      `json:"repair_mask,omitempty"`
+	FeedbackLoss  float64     `json:"feedback_loss,omitempty"`
 }
 
 func asMillis(duration time.Duration) float64 {
@@ -111,6 +114,18 @@ func DecodeFrame(frame wire.Frame) Frame {
 		if err == nil {
 			traced.Maximum = limit
 			traced.Bidirectional = true
+		}
+	case wire.FrameTypeRepair:
+		parsed, err := wire.ParseRepairBody(frame.Body)
+		if err == nil {
+			traced.RepairSeed = parsed.Seed
+			traced.RepairMask = parsed.Mask
+			traced.Length = len(parsed.Data)
+		}
+	case wire.FrameTypeFECFeedback:
+		loss, err := wire.ParseFECFeedbackBody(frame.Body)
+		if err == nil {
+			traced.FeedbackLoss = float64(loss) / 65535
 		}
 	}
 	return traced

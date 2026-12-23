@@ -6,7 +6,7 @@ import (
 
 const burstWindow = 200 * time.Microsecond
 
-const burstPackets = 10
+const burstPackets = 2
 
 type pacer struct {
 	budgetAtLastSent int64

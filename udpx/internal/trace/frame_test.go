@@ -113,3 +113,19 @@ func TestAppendFrameMatchesDecodeFrames(t *testing.T) {
 		t.Fatalf("ranges differ: %v vs %v", frames[1].AckedRanges, decoded[1].AckedRanges)
 	}
 }
+
+func TestDecodeFECFrames(t *testing.T) {
+	payload := wire.AppendRepair(nil, wire.RepairFrame{Seed: 0x12345678, Mask: 0x8000000000000015, Data: []byte{1, 2, 3}})
+	payload = wire.AppendFECFeedback(payload, 0x8000)
+	frames := DecodeFrames(payload)
+	if len(frames) != 2 {
+		t.Fatalf("decoded %d frames: %+v", len(frames), frames)
+	}
+	if frames[0].FrameType != "repair" || frames[0].RepairSeed != 0x12345678 ||
+		frames[0].RepairMask != 0x8000000000000015 || frames[0].Length != 3 {
+		t.Fatalf("repair frame: %+v", frames[0])
+	}
+	if frames[1].FrameType != "fec_feedback" || frames[1].FeedbackLoss < 0.4999 || frames[1].FeedbackLoss > 0.5001 {
+		t.Fatalf("feedback frame: %+v", frames[1])
+	}
+}
