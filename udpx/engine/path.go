@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
+	"math"
 	"net"
 	"reflect"
 	"syscall"
@@ -33,6 +34,16 @@ type Path struct {
 	Remote     net.Addr
 	Generation uint64
 	OwnsSocket bool
+}
+
+type pathEntry struct {
+	id           uint64
+	socket       net.PacketConn
+	io           udpio.Conn
+	remote       net.Addr
+	readerOn     bool
+	expiresAt    time.Time
+	probeResults []probeResult
 }
 
 func buildPath(socket net.PacketConn, remote net.Addr, generation uint64, ownsSocket bool) *Path {
@@ -86,6 +97,90 @@ func isMessageTooLong(err error) bool {
 	return errors.Is(err, syscall.EMSGSIZE)
 }
 
+func (c *Conn) entryForSocket(socket net.PacketConn) *pathEntry {
+	if socket == nil {
+		return nil
+	}
+	for _, entry := range c.entries {
+		if sameSocket(entry.socket, socket) {
+			return entry
+		}
+	}
+	return nil
+}
+
+func (c *Conn) entryAlive(entry *pathEntry) bool {
+	for _, candidate := range c.entries {
+		if candidate == entry {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Conn) activeEntry() *pathEntry {
+	path := c.path.Load()
+	if path == nil {
+		return nil
+	}
+	return c.entryForSocket(path.socket)
+}
+
+func (c *Conn) addEntry(socket net.PacketConn, io udpio.Conn, remote net.Addr) *pathEntry {
+	c.nextEntryID++
+	entry := &pathEntry{
+		id:     c.nextEntryID,
+		socket: socket,
+		io:     io,
+		remote: remote,
+	}
+	c.entries = append(c.entries, entry)
+	return entry
+}
+
+func (c *Conn) ensurePathEntry(path *Path) *pathEntry {
+	if path == nil || path.socket == nil {
+		return nil
+	}
+	if entry := c.entryForSocket(path.socket); entry != nil {
+		return entry
+	}
+	if !path.OwnsSocket {
+		return nil
+	}
+	return c.addEntry(path.socket, path.io, path.Remote)
+}
+
+func (c *Conn) removeEntry(entry *pathEntry) {
+	for index, candidate := range c.entries {
+		if candidate == entry {
+			c.entries = append(c.entries[:index], c.entries[index+1:]...)
+			return
+		}
+	}
+}
+
+func (c *Conn) dropEntry(entry *pathEntry, reason string) {
+	if entry == nil || !c.entryAlive(entry) {
+		return
+	}
+	c.removeEntry(entry)
+	if entry.socket != nil {
+		_ = entry.socket.Close()
+	}
+	c.logDebug("path retired: ", reason, " remote=", entry.remote)
+}
+
+func (c *Conn) dropProbeCandidates(reason string) {
+	active := c.activeEntry()
+	for _, entry := range append([]*pathEntry(nil), c.entries...) {
+		if entry == active {
+			continue
+		}
+		c.dropEntry(entry, reason)
+	}
+}
+
 func (c *Conn) updateRemote(remote net.Addr, now time.Time) {
 	previous := c.path.Load()
 	if previous == nil || sameAddr(previous.Remote, remote) {
@@ -98,6 +193,9 @@ func (c *Conn) changeRemote(previous *Path, remote net.Addr, now time.Time) {
 	updated := *previous
 	updated.Remote = remote
 	c.path.Store(&updated)
+	if entry := c.entryForSocket(previous.socket); entry != nil {
+		entry.remote = remote
+	}
 	c.unblockPath()
 	c.logDebug("peer moved from ", previous.Remote, " to ", remote)
 	c.tracePathChanged(remote, "peer_moved", 0)
@@ -108,6 +206,10 @@ func (c *Conn) changeRemote(previous *Path, remote net.Addr, now time.Time) {
 }
 
 func (c *Conn) applySetPath(socket net.PacketConn, remote net.Addr, ownsSocket bool, now time.Time) error {
+	return c.applySetPathWithReason(socket, remote, ownsSocket, now, "migration")
+}
+
+func (c *Conn) applySetPathWithReason(socket net.PacketConn, remote net.Addr, ownsSocket bool, now time.Time, reason string) error {
 	if c.closing {
 		return net.ErrClosed
 	}
@@ -122,17 +224,50 @@ func (c *Conn) applySetPath(socket net.PacketConn, remote net.Addr, ownsSocket b
 		c.changeRemote(previous, remote, now)
 		return nil
 	}
-	next := buildPath(socket, remote, previous.Generation+1, ownsSocket)
+	entry := c.entryForSocket(socket)
+	nextIO := udpio.New(socket)
+	if entry != nil {
+		nextIO = entry.io
+	}
+	next := &Path{
+		socket:     socket,
+		io:         nextIO,
+		Remote:     remote,
+		Generation: previous.Generation + 1,
+		OwnsSocket: ownsSocket,
+	}
 	c.path.Store(next)
 	c.resetPathState(previous, next, now)
 	c.statsPathSwitches.Add(1)
 	if ownsSocket {
-		c.startReaders(next)
+		if entry == nil {
+			entry = c.addEntry(socket, nextIO, remote)
+		}
+		entry.remote = remote
+		entry.expiresAt = time.Time{}
+		c.startReader(entry)
+		if previous.OwnsSocket {
+			previousEntry := c.entryForSocket(previous.socket)
+			if previousEntry != nil {
+				if c.probeEnabled {
+					c.demoteEntry(previousEntry, previous.Remote, now)
+				} else {
+					c.dropEntry(previousEntry, "replaced")
+				}
+			} else {
+				previous.closeOwnedSockets()
+			}
+		}
 	}
-	previous.closeOwnedSockets()
+	c.trimCandidates()
 	c.logDebug("migration to ", remote, " generation=", next.Generation)
-	c.tracePathChanged(remote, "migration", next.Generation)
+	c.tracePathChanged(remote, reason, next.Generation)
 	return nil
+}
+
+func (c *Conn) demoteEntry(entry *pathEntry, remote net.Addr, now time.Time) {
+	entry.remote = remote
+	entry.expiresAt = now.Add(c.probeConfig.candidateLifetime(entry.id))
 }
 
 func (c *Conn) resetPathState(previous, next *Path, now time.Time) {
@@ -167,6 +302,25 @@ func (c *Conn) resetPathState(previous, next *Path, now time.Time) {
 	c.startPathChallenge(now)
 }
 
+func (c *Conn) pickRecoveryEntry(failed *Path, now time.Time) *pathEntry {
+	var best *pathEntry
+	bestLoss := math.Inf(1)
+	for _, entry := range c.entries {
+		if sameSocket(entry.socket, failed.socket) {
+			continue
+		}
+		loss := math.Inf(1)
+		if stats, ok := c.probeStats(entry, now); ok {
+			loss = stats.loss
+		}
+		if best == nil || loss < bestLoss {
+			best = entry
+			bestLoss = loss
+		}
+	}
+	return best
+}
+
 func (c *Conn) recoverPath(failed *Path, now time.Time) bool {
 	if c.deps.NewPath == nil {
 		return false
@@ -178,6 +332,13 @@ func (c *Conn) recoverPath(failed *Path, now time.Time) bool {
 		return false
 	}
 	c.recoveryAttemptAt = now
+	if entry := c.pickRecoveryEntry(failed, now); entry != nil {
+		if err := c.applySetPathWithReason(entry.socket, entry.remote, true, now, "recovery"); err == nil {
+			c.pathRecoveries++
+			c.statsPathRecoveries.Add(1)
+			return true
+		}
+	}
 	socket, remote, err := c.deps.NewPath()
 	if err != nil {
 		if !isTimeout(err) {
@@ -188,7 +349,7 @@ func (c *Conn) recoverPath(failed *Path, now time.Time) bool {
 	if remote == nil {
 		remote = failed.Remote
 	}
-	if err = c.applySetPath(socket, remote, true, now); err != nil {
+	if err = c.applySetPathWithReason(socket, remote, true, now, "recovery"); err != nil {
 		if socket != nil {
 			_ = socket.Close()
 		}
@@ -219,6 +380,9 @@ func (c *Conn) handleRepath(now time.Time) {
 	}
 	if c.deps.NewPath == nil {
 		return
+	}
+	if c.probeEnabled {
+		c.dropProbeCandidates("repath")
 	}
 	if c.recoverPath(c.path.Load(), now) {
 		c.traceRepath()

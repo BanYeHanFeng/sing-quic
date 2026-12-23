@@ -7,12 +7,15 @@ import (
 	"github.com/sagernet/sing/common/logger"
 )
 
+type PathProbeOptions = engine.PathProbeConfig
+
 type TransportOptions struct {
 	Logger      logger.Logger
 	IdleTimeout time.Duration
 	Heartbeat   time.Duration
 	MTU         int
 	Trace       TraceOptions
+	PathProbe   PathProbeOptions
 }
 
 func (o TransportOptions) engineConfig() engine.Config {
@@ -20,6 +23,7 @@ func (o TransportOptions) engineConfig() engine.Config {
 		IdleTimeout:     o.IdleTimeout,
 		KeepAlivePeriod: o.Heartbeat,
 		MTU:             o.MTU,
+		PathProbe:       o.PathProbe,
 	}
 }
 

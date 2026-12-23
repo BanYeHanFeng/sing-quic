@@ -5,7 +5,6 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-quic/udpx/internal/trace"
-	"github.com/sagernet/sing-quic/udpx/udpio"
 	"github.com/sagernet/sing-quic/udpx/wire"
 )
 
@@ -20,32 +19,31 @@ type inboundPacket struct {
 }
 
 type readError struct {
-	generation uint64
-	err        error
+	entry *pathEntry
+	probe bool
+	err   error
 }
 
-func (c *Conn) startReaders(path *Path) {
-	if !path.OwnsSocket {
+func (c *Conn) startReader(entry *pathEntry) {
+	if entry == nil || entry.readerOn {
 		return
 	}
+	entry.readerOn = true
 	c.readersWG.Add(1)
-	go c.readerLoop(path, path.io)
+	go c.readerLoop(entry)
 }
 
-func (c *Conn) readerLoop(path *Path, io udpio.Conn) {
+func (c *Conn) readerLoop(entry *pathEntry) {
 	defer c.readersWG.Done()
 	batch := acquireInboundBatch()
 	for {
-		packet, err := io.ReadPacket()
+		packet, err := entry.io.ReadPacket()
 		if err != nil {
 			releaseInboundBatch(batch)
 			if c.ctx.Err() != nil {
 				return
 			}
-			select {
-			case c.readErrors <- readError{generation: path.Generation, err: err}:
-			case <-c.ctx.Done():
-			}
+			c.reportReadError(readError{entry: entry, err: err})
 			return
 		}
 		arrival := c.clock.Now()
@@ -54,7 +52,7 @@ func (c *Conn) readerLoop(path *Path, io udpio.Conn) {
 				c.deliverInboundBatch(batch)
 				batch = acquireInboundBatch()
 			}
-			c.decodeInbound(batch, path, datagram, packet.Addr, arrival)
+			c.decodeInbound(batch, entry, datagram, packet.Addr, arrival)
 		})
 		packet.Release()
 		if len(batch.packets) == 0 {
@@ -65,13 +63,24 @@ func (c *Conn) readerLoop(path *Path, io udpio.Conn) {
 	}
 }
 
-func (c *Conn) decodeInbound(batch *inboundBatch, path *Path, datagram []byte, source net.Addr, arrival time.Time) {
+func (c *Conn) reportReadError(ev readError) {
+	select {
+	case c.readErrors <- ev:
+	case <-c.ctx.Done():
+	default:
+	}
+}
+
+func (c *Conn) decodeInbound(batch *inboundBatch, entry *pathEntry, datagram []byte, source net.Addr, arrival time.Time) {
 	if len(datagram) == 0 {
 		c.statsMalformed.Add(1)
 		c.tracePacketDropped(0, 0, "malformed")
 		return
 	}
 	if datagram[0]&0x80 != 0 {
+		if c.handlePathProbeEcho(entry, datagram, arrival) {
+			return
+		}
 		if c.handleSessionReset(datagram) {
 			return
 		}
@@ -99,7 +108,7 @@ func (c *Conn) decodeInbound(batch *inboundBatch, path *Path, datagram []byte, s
 		header:     header,
 		headerLen:  headerLen,
 		source:     source,
-		generation: path.Generation,
+		generation: c.pathGeneration(),
 		arrival:    arrival,
 	})
 }

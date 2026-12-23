@@ -33,16 +33,30 @@ type writeResult struct {
 func (c *Conn) writerLoop() {
 	defer close(c.writerDone)
 	for {
-		batch, ok := <-c.writeCh
-		if !ok {
-			return
-		}
-		written, err := batch.io.WritePackets(batch.packets)
-		result := writeResult{batch: batch, written: written, err: err}
 		select {
-		case c.writeResult <- result:
-		case <-c.writerAbort:
-			return
+		case batch, ok := <-c.writeCh:
+			if !ok {
+				return
+			}
+			written, err := batch.io.WritePackets(batch.packets)
+			result := writeResult{batch: batch, written: written, err: err}
+			select {
+			case c.writeResult <- result:
+			case <-c.writerAbort:
+				return
+			}
+		case send := <-c.probeWrites:
+			c.writePathProbe(send)
 		}
+	}
+}
+
+func (c *Conn) writePathProbe(send pathProbeWrite) {
+	if send.entry == nil || send.entry.io == nil || len(send.data) == 0 {
+		return
+	}
+	_, err := send.entry.io.WritePackets([]udpio.Packet{{Data: send.data, Addr: send.addr}})
+	if err != nil {
+		c.reportReadError(readError{entry: send.entry, err: err, probe: true})
 	}
 }

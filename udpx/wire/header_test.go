@@ -198,7 +198,7 @@ func TestLongHeaderRejects(t *testing.T) {
 	}{
 		{"empty", nil, ErrShortPacket},
 		{"short header bit", append([]byte{0x40}, valid[1:]...), ErrNotLongHeader},
-		{"reserved type", append([]byte{0xc3}, valid[1:]...), ErrInvalidHandshakeType},
+		{"reserved type", append([]byte{0xc5}, valid[1:]...), ErrInvalidHandshakeType},
 		{"reserved type high", append([]byte{0xdf}, valid[1:]...), ErrInvalidHandshakeType},
 		{"reserved cid code", append([]byte{0xe0}, valid[1:]...), ErrInvalidCIDLength},
 		{"truncated version", valid[:2], ErrShortPacket},
@@ -211,7 +211,7 @@ func TestLongHeaderRejects(t *testing.T) {
 			t.Fatalf("%s: error %v, want %v", tc.name, err, tc.err)
 		}
 	}
-	if _, err := AppendLongHeader(nil, LongHeader{Type: 3}); !errors.Is(err, ErrInvalidHandshakeType) {
+	if _, err := AppendLongHeader(nil, LongHeader{Type: 5}); !errors.Is(err, ErrInvalidHandshakeType) {
 		t.Fatal(err)
 	}
 	reset, err := AppendSessionReset(nil, CID{Bytes: [8]byte{1, 2, 3, 4, 5, 6, 7, 8}, Len: 8})

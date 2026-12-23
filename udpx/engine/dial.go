@@ -63,10 +63,9 @@ func Dial(ctx context.Context, socket net.PacketConn, remote net.Addr, credentia
 		return nil, rejected
 	}
 	c.handler = handler
-	path := c.path.Load()
 	batch := acquireInboundBatch()
 	for _, packet := range pending {
-		c.decodeInbound(batch, path, packet, remote, c.clock.Now())
+		c.decodeInbound(batch, nil, packet, remote, c.clock.Now())
 	}
 	if len(batch.packets) > 0 {
 		c.deliverInboundBatch(batch)

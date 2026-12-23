@@ -100,6 +100,12 @@ type PathRepath struct {
 	Remote string `json:"remote"`
 }
 
+type PathProbe struct {
+	Remote       string  `json:"remote,omitempty"`
+	PreviousLoss float64 `json:"previous_loss,omitempty"`
+	Loss         float64 `json:"loss,omitempty"`
+}
+
 type ProbeTimeout struct {
 	Action string `json:"action"`
 }

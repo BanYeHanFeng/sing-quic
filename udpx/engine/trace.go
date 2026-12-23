@@ -202,6 +202,21 @@ func (c *Conn) traceProbeTimeout(action string) {
 	c.tracer.Record("recovery:probe_timeout", trace.ProbeTimeout{Action: action})
 }
 
+func (c *Conn) tracePathProbeMigrated(remote net.Addr, previousLoss, loss float64) {
+	if c.tracer == nil {
+		return
+	}
+	remoteString := ""
+	if remote != nil {
+		remoteString = remote.String()
+	}
+	c.tracer.Record("recovery:path_probe_migrated", trace.PathProbe{
+		Remote:       remoteString,
+		PreviousLoss: previousLoss,
+		Loss:         loss,
+	})
+}
+
 func (c *Conn) tracePathValidated(generation uint64) {
 	if c.tracer == nil {
 		return

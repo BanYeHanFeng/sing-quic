@@ -20,6 +20,7 @@ type ListenerStats struct {
 	Handshake  handshake.ServerStats
 	Malformed  uint64
 	UnknownCID uint64
+	PathProbes uint64
 }
 
 type Listener struct {
@@ -39,6 +40,7 @@ type Listener struct {
 	readers         sync.WaitGroup
 	statsMalformed  atomic.Uint64
 	statsUnknownCID atomic.Uint64
+	statsPathProbes atomic.Uint64
 	tracer          *trace.Recorder
 }
 
@@ -102,6 +104,7 @@ func (l *Listener) Stats() ListenerStats {
 		Handshake:  l.server.Stats(),
 		Malformed:  l.statsMalformed.Load(),
 		UnknownCID: l.statsUnknownCID.Load(),
+		PathProbes: l.statsPathProbes.Load(),
 	}
 }
 
@@ -195,6 +198,15 @@ func (l *Listener) dispatch(routes *[]inboundRoute, datagram []byte, source net.
 		return
 	}
 	if datagram[0]&0x80 != 0 {
+		if header, _, parseErr := wire.ParseLongHeader(datagram); parseErr == nil {
+			switch header.Type {
+			case wire.HandshakePathProbe:
+				l.answerPathProbe(datagram, source)
+				return
+			case wire.HandshakeSessionReset:
+				return
+			}
+		}
 		hello := make([]byte, len(datagram))
 		copy(hello, datagram)
 		l.handleHello(hello, source)
@@ -269,6 +281,24 @@ func (l *Listener) sendSessionReset(cid wire.CID, source net.Addr) {
 		return
 	}
 	l.tracer.Record("udpx:session_reset_sent", trace.SessionResetSent{Source: source.String(), ID: cidHex(cid)})
+}
+
+func (l *Listener) answerPathProbe(datagram []byte, source net.Addr) {
+	nonce, response, err := wire.ParsePathProbe(datagram)
+	if err != nil || response {
+		return
+	}
+	reply, err := wire.AppendPathProbe(nil, nonce, true)
+	if err != nil {
+		return
+	}
+	if _, err = l.io.WritePackets([]udpio.Packet{{Data: reply, Addr: source}}); err != nil {
+		if l.ctx.Err() == nil {
+			l.deps.Logger.Debug("udpx: answer path probe to ", source, " failed: ", err)
+		}
+		return
+	}
+	l.statsPathProbes.Add(1)
 }
 
 func (l *Listener) handleHello(hello []byte, source net.Addr) {

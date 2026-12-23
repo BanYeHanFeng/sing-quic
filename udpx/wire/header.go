@@ -148,6 +148,14 @@ const (
 	// HandshakeSessionReset is a stateless hint: the sender holds no session
 	// for the echoed connection ID. It carries no body.
 	HandshakeSessionReset HandshakeType = 2
+	// HandshakePathProbe and HandshakePathProbeResponse form a stateless echo
+	// used by the client to measure loss on candidate sockets without
+	// touching the session: the server copies the nonce back to the source
+	// address. It carries no connection ID.
+	HandshakePathProbe         HandshakeType = 3
+	HandshakePathProbeResponse HandshakeType = 4
+
+	maxHandshakeType = HandshakePathProbeResponse
 )
 
 type LongHeader struct {
@@ -165,7 +173,7 @@ func AppendSessionReset(dst []byte, cid CID) ([]byte, error) {
 }
 
 func AppendLongHeader(dst []byte, h LongHeader) ([]byte, error) {
-	if h.Type > HandshakeSessionReset {
+	if h.Type > maxHandshakeType {
 		return dst, ErrInvalidHandshakeType
 	}
 	code, err := cidCode(h.CID)
@@ -188,7 +196,7 @@ func ParseLongHeader(packet []byte) (LongHeader, int, error) {
 		return LongHeader{}, 0, ErrNotLongHeader
 	}
 	messageType := flags & longFlagsTypeMask
-	if messageType > byte(HandshakeSessionReset) {
+	if messageType > byte(maxHandshakeType) {
 		return LongHeader{}, 0, ErrInvalidHandshakeType
 	}
 	cidLen, err := cidLenOfCode((flags >> shortFlagsCIDShift) & cidLengthCodeMask)

@@ -25,7 +25,7 @@ const (
 	minMTU               = 1200
 	inboundQueueSize     = 32
 	requestQueueSize     = 16
-	readErrorQueueSize   = 4
+	readErrorQueueSize   = 64
 	writeResultQueueSize = 8
 	maxSendBatch         = 16
 	maxControlReason     = 256
@@ -114,12 +114,14 @@ type Config struct {
 	IdleTimeout     time.Duration
 	KeepAlivePeriod time.Duration
 	MTU             int
+	PathProbe       PathProbeConfig
 }
 
 func (c Config) withDefaults() Config {
 	if c.IdleTimeout <= 0 {
 		c.IdleTimeout = defaultIdleTimeout
 	}
+	c.PathProbe = c.PathProbe.withDefaults()
 	return c
 }
 
@@ -130,7 +132,9 @@ type Dependencies struct {
 	Clock    Clock
 	Trace    TraceOptions
 	MTUCache *MTUCache
-	// NewPath dials a replacement path, returning the socket and peer address.
+	// NewPath dials an additional path towards the peer, returning the socket
+	// and peer address. It is used to recover broken paths and, when client
+	// path probing is enabled, to fill the candidate path pool.
 	NewPath    func() (socket net.PacketConn, remote net.Addr, err error)
 	NewHandler func(conn *Conn) Handler
 }
@@ -209,6 +213,9 @@ type ConnStats struct {
 	PathResponsesSent    uint64
 	PathResponsesRecv    uint64
 	PathsValidated       uint64
+	PathProbesSent       uint64
+	PathProbesReceived   uint64
+	PathMigrations       uint64
 }
 
 type Conn struct {
@@ -240,6 +247,23 @@ type Conn struct {
 	handler                   Handler
 	onClose                   func()
 	path                      atomic.Pointer[Path]
+	entries                   []*pathEntry
+	nextEntryID               uint64
+	probeConfig               PathProbeConfig
+	probeEnabled              bool
+	pathProbeSeq              uint64
+	pathProbeNextAt           time.Time
+	pendingProbes             map[uint64]pendingPathProbe
+	probeResponses            chan pathProbeResponse
+	probeWrites               chan pathProbeWrite
+	probeOffers               chan pathOffer
+	offerMu                   sync.Mutex
+	offersClosed              bool
+	pendingOffers             int
+	offerRetryAt              time.Time
+	offerBackoff              time.Duration
+	migrateConfirm            int
+	migrateLastAt             time.Time
 	mtu                       atomic.Int64
 	tracer                    *trace.Recorder
 	mtuState                  mtuState
@@ -367,6 +391,9 @@ type Conn struct {
 	statsPathResponsesSent    atomic.Uint64
 	statsPathResponsesRecv    atomic.Uint64
 	statsPathsValidated       atomic.Uint64
+	statsPathProbesSent       atomic.Uint64
+	statsPathProbesReceived   atomic.Uint64
+	statsPathMigrations       atomic.Uint64
 }
 
 type requestKind uint8
@@ -435,6 +462,10 @@ func newConn(path *Path, result *handshake.Result, config Config, deps Dependenc
 		writeCh:          make(chan writeBatch, 1),
 		writeResult:      make(chan writeResult, writeResultQueueSize),
 		readErrors:       make(chan readError, readErrorQueueSize),
+		probeResponses:   make(chan pathProbeResponse, pathProbeResponseQueue),
+		probeWrites:      make(chan pathProbeWrite, pathProbeWriteQueue),
+		probeOffers:      make(chan pathOffer, pathProbeOfferQueue),
+		pendingProbes:    make(map[uint64]pendingPathProbe),
 		repathCh:         make(chan struct{}, 1),
 		timerCh:          make(chan struct{}, 1),
 		streamEvents:     make(chan struct{}, 64),
@@ -442,6 +473,15 @@ func newConn(path *Path, result *handshake.Result, config Config, deps Dependenc
 		writerAbort:      make(chan struct{}),
 	}
 	remote := path.Remote
+	c.probeConfig = config.PathProbe
+	c.probeEnabled = initiator && deps.NewPath != nil && c.probeConfig.enabled()
+	if c.probeEnabled {
+		if token, ok := randomPathToken(); ok {
+			c.pathProbeSeq = token
+		} else {
+			c.pathProbeSeq = uint64(c.clock.Now().UnixNano())
+		}
+	}
 	c.sendCipher.Store(result.Send)
 	c.recvCipher.Store(result.Recv)
 	c.initStreamTable()
@@ -471,8 +511,14 @@ func newConn(path *Path, result *handshake.Result, config Config, deps Dependenc
 
 func (c *Conn) start() {
 	go c.writerLoop()
+	now := c.clock.Now()
 	if path := c.path.Load(); path != nil {
-		c.startReaders(path)
+		if entry := c.ensurePathEntry(path); entry != nil {
+			c.startReader(entry)
+		}
+	}
+	if c.probeEnabled {
+		c.pathProbeNextAt = now.Add(time.Duration(c.pathProbeSeq % uint64(c.probeConfig.Interval)))
 	}
 	go c.run()
 }
@@ -597,6 +643,9 @@ func (c *Conn) Stats() ConnStats {
 		PathResponsesSent:    c.statsPathResponsesSent.Load(),
 		PathResponsesRecv:    c.statsPathResponsesRecv.Load(),
 		PathsValidated:       c.statsPathsValidated.Load(),
+		PathProbesSent:       c.statsPathProbesSent.Load(),
+		PathProbesReceived:   c.statsPathProbesReceived.Load(),
+		PathMigrations:       c.statsPathMigrations.Load(),
 	}
 }
 
@@ -727,6 +776,10 @@ func (c *Conn) run() {
 			c.handleWriteResult(res, c.clock.Now())
 		case ev := <-c.readErrors:
 			c.handleReadError(ev, c.clock.Now())
+		case res := <-c.probeResponses:
+			c.handlePathProbeResponse(res, c.clock.Now())
+		case offer := <-c.probeOffers:
+			c.handlePathOffer(offer, c.clock.Now())
 		case <-c.streamEvents:
 		case <-c.repathCh:
 			c.handleRepath(c.clock.Now())
@@ -802,6 +855,9 @@ func (c *Conn) nextDeadline(now time.Time) time.Time {
 	}
 	if deadline := c.mtuState.nextRetry(); !deadline.IsZero() {
 		consider(deadline)
+	}
+	if c.probeEnabled && !c.pathProbeNextAt.IsZero() {
+		consider(c.pathProbeNextAt)
 	}
 	return next
 }
@@ -907,6 +963,9 @@ func (c *Conn) runTimers(now time.Time) {
 		if err := c.ptoProbe(now); err != nil {
 			c.handleProbeTimeout(now)
 		}
+	}
+	if c.probeEnabled && !c.closing && !c.pathProbeNextAt.IsZero() && !now.Before(c.pathProbeNextAt) {
+		c.runPathProbes(now)
 	}
 }
 
@@ -1256,8 +1315,20 @@ func (c *Conn) handleReadError(ev readError, now time.Time) {
 	if c.closing {
 		return
 	}
+	entry := ev.entry
+	if entry == nil || !c.entryAlive(entry) {
+		return
+	}
 	current := c.path.Load()
-	if current == nil || ev.generation != current.Generation {
+	if current == nil || !sameSocket(current.socket, entry.socket) {
+		if ev.probe && !isPathFailure(ev.err) {
+			return
+		}
+		c.logDebug("path candidate failed: ", ev.err)
+		c.dropEntry(entry, "io_error")
+		return
+	}
+	if ev.probe && !isPathFailure(ev.err) {
 		return
 	}
 	if isPathFailure(ev.err) {
@@ -1553,6 +1624,28 @@ func (c *Conn) finalize() {
 	path := c.path.Load()
 	if path != nil {
 		path.closeOwnedSockets()
+	}
+	for _, entry := range c.entries {
+		if entry.socket != nil {
+			_ = entry.socket.Close()
+		}
+	}
+	c.entries = nil
+	c.pendingProbes = nil
+	c.offerMu.Lock()
+	c.offersClosed = true
+	c.offerMu.Unlock()
+	c.pendingOffers = 0
+	for {
+		select {
+		case offer := <-c.probeOffers:
+			if offer.socket != nil {
+				_ = offer.socket.Close()
+			}
+			continue
+		default:
+		}
+		break
 	}
 	close(c.writeCh)
 	close(c.writerAbort)
