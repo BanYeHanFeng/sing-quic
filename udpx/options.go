@@ -9,6 +9,8 @@ import (
 
 type PathProbeOptions = engine.PathProbeConfig
 
+type FECConfig = engine.FECConfig
+
 type TransportOptions struct {
 	Logger      logger.Logger
 	IdleTimeout time.Duration
@@ -16,6 +18,7 @@ type TransportOptions struct {
 	MTU         int
 	Trace       TraceOptions
 	PathProbe   PathProbeOptions
+	FEC         FECConfig
 }
 
 func (o TransportOptions) engineConfig() engine.Config {
@@ -24,6 +27,7 @@ func (o TransportOptions) engineConfig() engine.Config {
 		KeepAlivePeriod: o.Heartbeat,
 		MTU:             o.MTU,
 		PathProbe:       o.PathProbe,
+		FEC:             o.FEC,
 	}
 }
 

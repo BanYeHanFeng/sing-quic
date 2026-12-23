@@ -14,6 +14,7 @@ type sentMeta struct {
 	arena        *rangeArena
 	controls     [][]byte
 	datagrams    int
+	repairs      int
 	trace        []trace.Frame
 }
 

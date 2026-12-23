@@ -456,7 +456,7 @@ func (b *packetBuilder) maxPayload() int {
 }
 
 func (b *packetBuilder) room() int {
-	return b.maxPayload() - len(b.payload)
+	return b.maxPayload() - b.c.fecDataReserve() - len(b.payload)
 }
 
 func (b *packetBuilder) canContinue() bool {
@@ -497,7 +497,8 @@ func (b *packetBuilder) sealCurrent() bool {
 	if !b.canContinue() {
 		return false
 	}
-	packet, meta, err := b.c.sealPacket(b.path, b.c.sendPN, b.payload)
+	packetNumber := b.c.sendPN
+	packet, meta, err := b.c.sealPacket(b.path, packetNumber, b.payload)
 	if err != nil {
 		b.c.logDebug("build packet: ", err)
 		return false
@@ -506,6 +507,7 @@ func (b *packetBuilder) sealCurrent() bool {
 	meta.ack = b.ack
 	meta.ackEliciting = b.ackEliciting
 	meta.datagrams = b.datagrams
+	dataSymbol := len(b.ranges) > 0 || b.datagrams > 0
 	if b.ack {
 		b.c.statsAckFramesSent.Add(1)
 	}
@@ -526,6 +528,9 @@ func (b *packetBuilder) sealCurrent() bool {
 	if len(b.controls) > 0 {
 		meta.controls = append([][]byte(nil), b.controls...)
 	}
+	if dataSymbol {
+		b.c.recordFECSymbol(packetNumber, b.payload, b.now)
+	}
 	b.c.sendPN++
 	b.packets = append(b.packets, packet)
 	b.metas = append(b.metas, meta)
@@ -538,6 +543,9 @@ func (b *packetBuilder) sealCurrent() bool {
 	b.ping = false
 	b.closeFrame = false
 	b.datagrams = 0
+	if dataSymbol {
+		b.c.appendFECRepair(b)
+	}
 	return true
 }
 

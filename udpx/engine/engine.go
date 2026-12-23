@@ -115,6 +115,7 @@ type Config struct {
 	KeepAlivePeriod time.Duration
 	MTU             int
 	PathProbe       PathProbeConfig
+	FEC             FECConfig
 }
 
 func (c Config) withDefaults() Config {
@@ -216,6 +217,12 @@ type ConnStats struct {
 	PathProbesSent       uint64
 	PathProbesReceived   uint64
 	PathMigrations       uint64
+	FECRepairsSent       uint64
+	FECRepairBytesSent   uint64
+	FECRepairsReceived   uint64
+	FECRecovered         uint64
+	FECFeedbacksSent     uint64
+	FECFeedbacksReceived uint64
 }
 
 type Conn struct {
@@ -327,6 +334,7 @@ type Conn struct {
 	datagramQueued            int
 	datagramNextID            uint32
 	datagramReassembler       datagramReassembler
+	fec                       *fecState
 	sendFlowMu                sync.Mutex
 	sendDataUsed              uint64
 	sendDataLimit             uint64
@@ -394,6 +402,12 @@ type Conn struct {
 	statsPathProbesSent       atomic.Uint64
 	statsPathProbesReceived   atomic.Uint64
 	statsPathMigrations       atomic.Uint64
+	statsFECRepairsSent       atomic.Uint64
+	statsFECRepairBytesSent   atomic.Uint64
+	statsFECRepairsReceived   atomic.Uint64
+	statsFECRecovered         atomic.Uint64
+	statsFECFeedbacksSent     atomic.Uint64
+	statsFECFeedbacksReceived atomic.Uint64
 }
 
 type requestKind uint8
@@ -430,6 +444,7 @@ const (
 	frameKindClose
 	frameKindControl
 	frameKindPath
+	frameKindFECFeedback
 )
 
 type pendingFrame struct {
@@ -473,6 +488,10 @@ func newConn(path *Path, result *handshake.Result, config Config, deps Dependenc
 		writerAbort:      make(chan struct{}),
 	}
 	remote := path.Remote
+	if config.FEC.Enabled {
+		c.fec = &fecState{}
+		c.fec.receiver.tracker.initialized = true
+	}
 	c.probeConfig = config.PathProbe
 	c.probeEnabled = initiator && deps.NewPath != nil && c.probeConfig.enabled()
 	if c.probeEnabled {
@@ -646,6 +665,12 @@ func (c *Conn) Stats() ConnStats {
 		PathProbesSent:       c.statsPathProbesSent.Load(),
 		PathProbesReceived:   c.statsPathProbesReceived.Load(),
 		PathMigrations:       c.statsPathMigrations.Load(),
+		FECRepairsSent:       c.statsFECRepairsSent.Load(),
+		FECRepairBytesSent:   c.statsFECRepairBytesSent.Load(),
+		FECRepairsReceived:   c.statsFECRepairsReceived.Load(),
+		FECRecovered:         c.statsFECRecovered.Load(),
+		FECFeedbacksSent:     c.statsFECFeedbacksSent.Load(),
+		FECFeedbacksReceived: c.statsFECFeedbacksReceived.Load(),
 	}
 }
 
@@ -1049,6 +1074,13 @@ func (c *Conn) flush(now time.Time) {
 	if c.pingPending {
 		builder.appendControl(wire.AppendPing(nil), frameKindPing)
 	}
+	if c.fec != nil {
+		if encoded, ok := c.fec.receiver.buildFeedback(now); ok {
+			if builder.appendControl(encoded, frameKindFECFeedback) {
+				c.statsFECFeedbacksSent.Add(1)
+			}
+		}
+	}
 	if c.mtuProbeReady() {
 		c.cc.OnAppLimited()
 		c.packMTUProbe(builder, now)
@@ -1449,10 +1481,34 @@ func (c *Conn) processPayload(traceFrames *[]trace.Frame, packet *inboundPacket,
 	c.statsPacketsReceived.Add(1)
 	c.lastHeard = now
 	c.notePathAlive()
+	if c.fec != nil {
+		c.fec.receiver.onPacket(packetNumber, now, false)
+	}
+	ackEliciting, hasData, closeFrame, aborted := c.processFrames(traceFrames, payload, packetNumber, now)
+	if aborted || c.closing {
+		return
+	}
+	if c.fec != nil && hasData {
+		c.queueFECRecovered(c.fec.receiver.onSourceSymbol(packetNumber, payload, now))
+	}
+	if packet.source != nil && !sameAddr(c.path.Load().Remote, packet.source) {
+		c.updateRemote(packet.source, now)
+	}
+	if closeFrame != nil {
+		cause := closeErrorOfFrame(*closeFrame)
+		chosen, notify := c.decideClose(cause, false)
+		c.beginClose(chosen, notify, now)
+		return
+	}
+	if ackEliciting {
+		c.rx.noteAckEliciting(outOfOrder, now, c.delayedAck())
+	}
+	c.drainFECRecovered(now)
+}
+
+func (c *Conn) processFrames(traceFrames *[]trace.Frame, payload []byte, packetNumber uint64, now time.Time) (ackEliciting bool, hasData bool, closeFrame *wire.ConnectionCloseFrame, aborted bool) {
 	decoder := wire.Decoder{}
 	decoder.Reset(payload)
-	ackEliciting := false
-	var closeFrame *wire.ConnectionCloseFrame
 	for decoder.Next() {
 		frame := decoder.Frame()
 		if traceFrames != nil {
@@ -1471,85 +1527,112 @@ func (c *Conn) processPayload(traceFrames *[]trace.Frame, packet *inboundPacket,
 		case wire.FrameTypePing:
 			if len(frame.Body) != 0 {
 				c.handleProtocolError(errors.New("ping frame has a body"), now)
-				return
+				return ackEliciting, hasData, closeFrame, true
 			}
 			c.statsPingsReceived.Add(1)
 		case wire.FrameTypeConnectionClose:
 			parsed, parseErr := wire.ParseConnectionCloseBody(frame.Body)
 			if parseErr != nil {
 				c.handleProtocolError(fmt.Errorf("parse connection close: %w", parseErr), now)
-				return
+				return ackEliciting, hasData, closeFrame, true
 			}
 			closeFrame = &parsed
 		case wire.FrameTypeAck:
 			var ackFrame wire.AckFrame
 			if parseErr := wire.ParseAckBody(&ackFrame, frame.Body); parseErr != nil {
 				c.handleProtocolError(fmt.Errorf("parse ack: %w", parseErr), now)
-				return
+				return ackEliciting, hasData, closeFrame, true
 			}
 			c.handlePeerAck(&ackFrame, now)
 		case wire.FrameTypeStream:
 			streamFrame, parseErr := wire.ParseStreamBody(frame.Body, frame.Flags&wire.FrameFlagStreamFin != 0)
 			if parseErr != nil {
 				c.handleProtocolError(fmt.Errorf("parse stream: %w", parseErr), now)
-				return
+				return ackEliciting, hasData, closeFrame, true
 			}
+			hasData = true
 			if streamErr := c.handleStreamFrame(&streamFrame, now); streamErr != nil {
 				c.handleStreamError(streamErr, now)
-				return
+				return ackEliciting, hasData, closeFrame, true
 			}
 		case wire.FrameTypeMaxData:
 			limit, parseErr := wire.ParseMaxDataBody(frame.Body)
 			if parseErr != nil {
 				c.handleProtocolError(fmt.Errorf("parse max data: %w", parseErr), now)
-				return
+				return ackEliciting, hasData, closeFrame, true
 			}
 			c.handleMaxData(limit)
 		case wire.FrameTypeMaxStreamData:
 			streamID, limit, parseErr := wire.ParseMaxStreamDataBody(frame.Body)
 			if parseErr != nil {
 				c.handleProtocolError(fmt.Errorf("parse max stream data: %w", parseErr), now)
-				return
+				return ackEliciting, hasData, closeFrame, true
 			}
 			c.handleMaxStreamData(streamID, limit)
 		case wire.FrameTypeResetStream:
 			resetFrame, parseErr := wire.ParseResetStreamBody(frame.Body)
 			if parseErr != nil {
 				c.handleProtocolError(fmt.Errorf("parse reset stream: %w", parseErr), now)
-				return
+				return ackEliciting, hasData, closeFrame, true
 			}
 			if resetErr := c.handleResetStreamFrame(&resetFrame, now); resetErr != nil {
 				c.handleStreamError(resetErr, now)
-				return
+				return ackEliciting, hasData, closeFrame, true
 			}
 		case wire.FrameTypeMaxStreams:
 			limit, parseErr := wire.ParseMaxStreamsBody(frame.Body)
 			if parseErr != nil {
 				c.handleProtocolError(fmt.Errorf("parse max streams: %w", parseErr), now)
-				return
+				return ackEliciting, hasData, closeFrame, true
 			}
 			c.handleMaxStreams(limit)
 		case wire.FrameTypeDatagram:
 			datagramFrame, parseErr := wire.ParseDatagramBody(frame.Body)
 			if parseErr != nil {
 				c.handleProtocolError(fmt.Errorf("parse datagram: %w", parseErr), now)
-				return
+				return ackEliciting, hasData, closeFrame, true
 			}
+			hasData = true
 			c.handleDatagramFrame(&datagramFrame, now)
 		case wire.FrameTypePathChallenge:
 			token, parseErr := wire.ParsePathTokenBody(frame.Body)
 			if parseErr != nil {
 				c.handleProtocolError(fmt.Errorf("parse path challenge: %w", parseErr), now)
-				return
+				return ackEliciting, hasData, closeFrame, true
 			}
 			c.handlePathChallenge(token)
 		case wire.FrameTypePathResponse:
 			token, parseErr := wire.ParsePathTokenBody(frame.Body)
 			if parseErr != nil {
 				c.handleProtocolError(fmt.Errorf("parse path response: %w", parseErr), now)
-				return
+				return ackEliciting, hasData, closeFrame, true
 			}
 			c.handlePathResponse(token, now)
+		case wire.FrameTypeRepair:
+			repairFrame, parseErr := wire.ParseRepairBody(frame.Body)
+			if parseErr != nil {
+				c.handleProtocolError(fmt.Errorf("parse repair: %w", parseErr), now)
+				return ackEliciting, hasData, closeFrame, true
+			}
+			if c.fec != nil {
+				recovered, repairErr := c.fec.receiver.onRepair(packetNumber, &repairFrame, now)
+				if repairErr != nil {
+					c.handleProtocolError(fmt.Errorf("repair frame: %w", repairErr), now)
+					return ackEliciting, hasData, closeFrame, true
+				}
+				c.statsFECRepairsReceived.Add(1)
+				c.queueFECRecovered(recovered)
+			}
+		case wire.FrameTypeFECFeedback:
+			loss, parseErr := wire.ParseFECFeedbackBody(frame.Body)
+			if parseErr != nil {
+				c.handleProtocolError(fmt.Errorf("parse fec feedback: %w", parseErr), now)
+				return ackEliciting, hasData, closeFrame, true
+			}
+			if c.fec != nil {
+				c.fec.sender.onFeedback(float64(loss) / 65535)
+				c.statsFECFeedbacksReceived.Add(1)
+			}
 		default:
 			c.statsUnimplementedFrames.Add(1)
 		}
@@ -1559,20 +1642,9 @@ func (c *Conn) processPayload(traceFrames *[]trace.Frame, packet *inboundPacket,
 	}
 	if err := decoder.Err(); err != nil {
 		c.handleProtocolError(fmt.Errorf("decode frames: %w", err), now)
-		return
+		return ackEliciting, hasData, closeFrame, true
 	}
-	if !sameAddr(c.path.Load().Remote, packet.source) {
-		c.updateRemote(packet.source, now)
-	}
-	if closeFrame != nil {
-		cause := closeErrorOfFrame(*closeFrame)
-		chosen, notify := c.decideClose(cause, false)
-		c.beginClose(chosen, notify, now)
-		return
-	}
-	if ackEliciting {
-		c.rx.noteAckEliciting(outOfOrder, now, c.delayedAck())
-	}
+	return ackEliciting, hasData, closeFrame, false
 }
 
 func (c *Conn) handleProtocolError(err error, now time.Time) {
@@ -1621,6 +1693,11 @@ func (c *Conn) finalize() {
 	c.releaseSentPackets(c.inFlight.clear())
 	c.controlRetransmit = nil
 	c.spurious = nil
+	if c.fec != nil {
+		c.fec.queue = nil
+		c.fec.receiver.symbols = nil
+		c.fec.receiver.rows = nil
+	}
 	path := c.path.Load()
 	if path != nil {
 		path.closeOwnedSockets()

@@ -123,6 +123,7 @@ type sentPacket struct {
 	arena        *rangeArena
 	controls     [][]byte
 	datagrams    int
+	repairs      int
 	sendState    congestion.SendState
 }
 
@@ -306,6 +307,7 @@ func (c *Conn) trackSentPacket(meta sentMeta, now time.Time) {
 	packet.arena = meta.arena
 	packet.controls = meta.controls
 	packet.datagrams = meta.datagrams
+	packet.repairs = meta.repairs
 	packet.sendState = c.cc.OnPacketSent(now, c.inFlight.bytes, congestion.PacketNumber(meta.packetNumber), congestion.ByteCount(meta.size))
 	c.inFlight.append(packet)
 	c.appLimited = false
@@ -334,7 +336,7 @@ func (c *Conn) requeuePacketContents(packet *sentPacket) {
 		c.queueControlRetransmit(control)
 		requeued = true
 	}
-	if !requeued && packet.datagrams == 0 && !c.closing && !c.mtuProbeInFlight(packet.packetNumber) {
+	if !requeued && packet.datagrams == 0 && packet.repairs == 0 && !c.closing && !c.mtuProbeInFlight(packet.packetNumber) {
 		c.pingPending = true
 	}
 }

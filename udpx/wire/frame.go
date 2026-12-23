@@ -17,6 +17,8 @@ const (
 	FrameTypeMaxStreams
 	FrameTypePathChallenge
 	FrameTypePathResponse
+	FrameTypeRepair
+	FrameTypeFECFeedback
 )
 
 const (
@@ -66,6 +68,8 @@ var frameSpecs = [16]FrameSpec{
 	FrameTypeMaxStreams:      {Known: true, Name: "max_streams", AckEliciting: true, Retransmittable: true},
 	FrameTypePathChallenge:   {Known: true, Name: "path_challenge", AckEliciting: true},
 	FrameTypePathResponse:    {Known: true, Name: "path_response", AckEliciting: true},
+	FrameTypeRepair:          {Known: true, Name: "repair", AckEliciting: true},
+	FrameTypeFECFeedback:     {Known: true, Name: "fec_feedback"},
 }
 
 func FrameInfo(frameType FrameType) FrameSpec {

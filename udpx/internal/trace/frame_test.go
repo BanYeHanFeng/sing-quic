@@ -29,7 +29,7 @@ func TestDecodeFrames(t *testing.T) {
 	payload = wire.AppendResetStream(payload, wire.ResetStreamFrame{StreamID: 4, FinalOffset: 500, ErrorCode: 3})
 	payload = wire.AppendMaxStreams(payload, 256)
 	payload = wire.AppendConnectionClose(payload, wire.ConnectionCloseFrame{ErrorCode: 2, Reason: "boom"})
-	payload = append(payload, 12, 3, 1, 2, 3)
+	payload = append(payload, 14, 3, 1, 2, 3)
 
 	frames := DecodeFrames(payload)
 	if len(frames) != 11 {

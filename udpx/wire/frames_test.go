@@ -226,12 +226,12 @@ func TestFrameRoundTrip(t *testing.T) {
 }
 
 func TestDecoderSkipsUnknownFrames(t *testing.T) {
-	payload := []byte{0x0d, 0x02, 0xde, 0xad, 0x01, 0x00}
+	payload := []byte{0x0e, 0x02, 0xde, 0xad, 0x01, 0x00}
 	frames := decodeFrames(t, payload)
 	if len(frames) != 2 {
 		t.Fatalf("decoded %d frames", len(frames))
 	}
-	if frames[0].Type != FrameType(13) || !bytes.Equal(frames[0].Body, []byte{0xde, 0xad}) {
+	if frames[0].Type != FrameType(14) || !bytes.Equal(frames[0].Body, []byte{0xde, 0xad}) {
 		t.Fatalf("unknown frame %+v", frames[0])
 	}
 	if spec := FrameInfo(frames[0].Type); spec.Known || spec.AckEliciting || spec.Retransmittable {
@@ -673,6 +673,8 @@ func TestFrameSpecs(t *testing.T) {
 		{FrameTypeMaxStreams, "max_streams", true, true},
 		{FrameTypePathChallenge, "path_challenge", true, false},
 		{FrameTypePathResponse, "path_response", true, false},
+		{FrameTypeRepair, "repair", true, false},
+		{FrameTypeFECFeedback, "fec_feedback", false, false},
 	}
 	for _, tc := range cases {
 		spec := FrameInfo(tc.frameType)
@@ -680,7 +682,7 @@ func TestFrameSpecs(t *testing.T) {
 			t.Fatalf("type %d spec %+v", tc.frameType, spec)
 		}
 	}
-	for frameType := FrameType(12); frameType < 16; frameType++ {
+	for frameType := FrameType(14); frameType < 16; frameType++ {
 		if spec := FrameInfo(frameType); spec.Known {
 			t.Fatalf("reserved type %d known as %s", frameType, spec.Name)
 		}
@@ -692,12 +694,12 @@ func TestFrameSpecs(t *testing.T) {
 
 func TestFrameFlagsRoundTrip(t *testing.T) {
 	for flags := uint8(0); flags < 16; flags++ {
-		encoded, err := AppendFrame(nil, Frame{Type: FrameType(13), Flags: flags, Body: []byte{1}})
+		encoded, err := AppendFrame(nil, Frame{Type: FrameType(14), Flags: flags, Body: []byte{1}})
 		if err != nil {
 			t.Fatal(err)
 		}
 		frames := decodeFrames(t, encoded)
-		if len(frames) != 1 || frames[0].Type != 13 || frames[0].Flags != flags {
+		if len(frames) != 1 || frames[0].Type != 14 || frames[0].Flags != flags {
 			t.Fatalf("flags %d became %+v", flags, frames)
 		}
 	}
