@@ -174,7 +174,7 @@ func TestMTUDifferentHostResetsRefusedCandidates(t *testing.T) {
 	c.mtuState.size = 1352
 	c.setMTU(1352)
 	sameHost := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9999}
-	if err := c.applySetPath(newMockPacketConn(nil, nil), nil, sameHost, false, now); err != nil {
+	if err := c.applySetPath(newMockPacketConn(nil, nil), sameHost, false, now); err != nil {
 		t.Fatal(err)
 	}
 	if c.MTU() != 1352 {
@@ -184,7 +184,7 @@ func TestMTUDifferentHostResetsRefusedCandidates(t *testing.T) {
 		t.Fatal("the same host forgot a refused candidate")
 	}
 	otherHost := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2), Port: 9999}
-	if err := c.applySetPath(newMockPacketConn(nil, nil), nil, otherHost, false, now); err != nil {
+	if err := c.applySetPath(newMockPacketConn(nil, nil), otherHost, false, now); err != nil {
 		t.Fatal(err)
 	}
 	if c.MTU() != minMTU {
@@ -376,7 +376,7 @@ func TestMTUUnansweredProbesAreNotRemembered(t *testing.T) {
 	silent.setWriteFn(func(packets []udpio.Packet) (int, error) {
 		return len(packets), nil
 	})
-	if err := pair.client.SetPath(silent, nil, pair.serverAddr); err != nil {
+	if err := pair.client.SetPath(silent, pair.serverAddr); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(5 * time.Second)

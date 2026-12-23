@@ -21,40 +21,27 @@ const (
 	pathRetryMaxShift     = 4
 	maxPendingPathFrames  = 8
 	// maxPathRecoveries bounds consecutive path migrations that never
-	// delivered a packet. Transports with an unlimited path factory (fake TCP
-	// allocates a fresh socket per migration) would otherwise migrate forever
-	// against a session the peer already dropped, so the session must be
-	// closed instead and let the caller re-handshake.
+	// delivered a packet, so a transport that can create paths without limit
+	// does not migrate forever against a session the peer already dropped;
+	// the session closes instead and lets the caller re-handshake.
 	maxPathRecoveries = 3
 )
 
-type pathEndpoint struct {
-	socket net.PacketConn
-	io     udpio.Conn
-}
-
 type Path struct {
-	Send       pathEndpoint
-	Recv       pathEndpoint
+	socket     net.PacketConn
+	io         udpio.Conn
 	Remote     net.Addr
 	Generation uint64
 	OwnsSocket bool
-	Split      bool
 }
 
-func buildPath(send, recv net.PacketConn, remote net.Addr, generation uint64, ownsSocket bool) *Path {
-	if recv == nil || sameSocket(recv, send) {
-		shared := udpio.New(send)
-		endpoint := pathEndpoint{socket: send, io: shared}
-		return &Path{Send: endpoint, Recv: endpoint, Remote: remote, Generation: generation, OwnsSocket: ownsSocket}
-	}
+func buildPath(socket net.PacketConn, remote net.Addr, generation uint64, ownsSocket bool) *Path {
 	return &Path{
-		Send:       pathEndpoint{socket: send, io: udpio.New(send)},
-		Recv:       pathEndpoint{socket: recv, io: udpio.New(recv)},
+		socket:     socket,
+		io:         udpio.New(socket),
 		Remote:     remote,
 		Generation: generation,
 		OwnsSocket: ownsSocket,
-		Split:      true,
 	}
 }
 
@@ -70,15 +57,10 @@ func sameSocket(a, b net.PacketConn) bool {
 }
 
 func (p *Path) closeOwnedSockets() {
-	if p == nil || !p.OwnsSocket {
+	if p == nil || !p.OwnsSocket || p.socket == nil {
 		return
 	}
-	if p.Send.socket != nil {
-		_ = p.Send.socket.Close()
-	}
-	if p.Recv.socket != nil && !sameSocket(p.Recv.socket, p.Send.socket) {
-		_ = p.Recv.socket.Close()
-	}
+	_ = p.socket.Close()
 }
 
 func isPathFailure(err error) bool {
@@ -125,7 +107,7 @@ func (c *Conn) changeRemote(previous *Path, remote net.Addr, now time.Time) {
 	c.startPathChallenge(now)
 }
 
-func (c *Conn) applySetPath(sendSocket, recvSocket net.PacketConn, remote net.Addr, ownsSocket bool, now time.Time) error {
+func (c *Conn) applySetPath(socket net.PacketConn, remote net.Addr, ownsSocket bool, now time.Time) error {
 	if c.closing {
 		return net.ErrClosed
 	}
@@ -133,27 +115,14 @@ func (c *Conn) applySetPath(sendSocket, recvSocket net.PacketConn, remote net.Ad
 	if remote == nil {
 		remote = previous.Remote
 	}
-	if sendSocket == nil && recvSocket == nil {
+	if socket == nil || sameSocket(socket, previous.socket) {
 		if sameAddr(previous.Remote, remote) {
 			return nil
 		}
 		c.changeRemote(previous, remote, now)
 		return nil
 	}
-	if sendSocket == nil {
-		sendSocket = recvSocket
-	}
-	if recvSocket == nil {
-		recvSocket = sendSocket
-	}
-	if sameSocket(sendSocket, previous.Send.socket) && sameSocket(recvSocket, previous.Recv.socket) {
-		if sameAddr(previous.Remote, remote) {
-			return nil
-		}
-		c.changeRemote(previous, remote, now)
-		return nil
-	}
-	next := buildPath(sendSocket, recvSocket, remote, previous.Generation+1, ownsSocket)
+	next := buildPath(socket, remote, previous.Generation+1, ownsSocket)
 	c.path.Store(next)
 	c.resetPathState(previous, next, now)
 	c.statsPathSwitches.Add(1)
@@ -183,7 +152,7 @@ func (c *Conn) resetPathState(previous, next *Path, now time.Time) {
 	c.keepAliveAt = time.Time{}
 	c.pathFrames = nil
 	previousMTU := c.mtuState
-	limit := udpio.PayloadLimit(next.Send.io, next.Remote)
+	limit := udpio.PayloadLimit(next.io, next.Remote)
 	c.mtuState = mtuState{}
 	if sameHost(previous.Remote, next.Remote) {
 		c.mtuState.inherit(previousMTU, c.config.MTU, limit)
@@ -195,13 +164,6 @@ func (c *Conn) resetPathState(previous, next *Path, now time.Time) {
 	c.initRecovery(c.mtuState.size)
 	c.updateCongestionStats()
 	c.lastHeard = now
-	if c.initiator && next.Split {
-		c.downlinkProbePending = true
-		c.downlinkProbeAt = now.Add(c.downlinkProbeInterval())
-	} else {
-		c.downlinkProbePending = false
-		c.downlinkProbeAt = time.Time{}
-	}
 	c.startPathChallenge(now)
 }
 
@@ -216,7 +178,7 @@ func (c *Conn) recoverPath(failed *Path, now time.Time) bool {
 		return false
 	}
 	c.recoveryAttemptAt = now
-	sendSocket, recvSocket, remote, err := c.deps.NewPath()
+	socket, remote, err := c.deps.NewPath()
 	if err != nil {
 		if !isTimeout(err) {
 			c.logDebug("no new path: ", err)
@@ -226,12 +188,9 @@ func (c *Conn) recoverPath(failed *Path, now time.Time) bool {
 	if remote == nil {
 		remote = failed.Remote
 	}
-	if err = c.applySetPath(sendSocket, recvSocket, remote, true, now); err != nil {
-		if sendSocket != nil {
-			_ = sendSocket.Close()
-		}
-		if recvSocket != nil && !sameSocket(recvSocket, sendSocket) {
-			_ = recvSocket.Close()
+	if err = c.applySetPath(socket, remote, true, now); err != nil {
+		if socket != nil {
+			_ = socket.Close()
 		}
 		return false
 	}

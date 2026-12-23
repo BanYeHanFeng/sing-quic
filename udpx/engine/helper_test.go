@@ -129,7 +129,7 @@ func setupPair(t testing.TB, options setupOptions) *testPair {
 		serverReady <- serverCreated{conn: conn, handler: handler}
 		return handler
 	}
-	listener, err := Listen(serverSocket, nil, handshake.NewMemoryVerifier(credential), options.serverConfig, serverDeps)
+	listener, err := Listen(serverSocket, handshake.NewMemoryVerifier(credential), options.serverConfig, serverDeps)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +152,7 @@ func setupPair(t testing.TB, options setupOptions) *testPair {
 	if options.clientRemote != nil {
 		remote = options.clientRemote(remote)
 	}
-	client, err := Dial(ctx, clientSocket, nil, remote, credential, options.clientConfig, clientDeps)
+	client, err := Dial(ctx, clientSocket, remote, credential, options.clientConfig, clientDeps)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -3,7 +3,6 @@ package udpx
 import (
 	"context"
 	"net"
-	"net/netip"
 	"sync"
 	"time"
 
@@ -39,7 +38,6 @@ type Service[U comparable] struct {
 	deps        engine.Dependencies
 	usersAccess sync.RWMutex
 	userMap     map[[handshake.KeyIDLen]byte]userRecord[U]
-	syn         *synGate
 	listener    *engine.Listener
 }
 
@@ -74,29 +72,21 @@ func NewService[U comparable](options ServiceOptions) (*Service[U], error) {
 		config:     options.engineConfig(),
 		deps:       options.engineDependencies(),
 		userMap:    make(map[[handshake.KeyIDLen]byte]userRecord[U]),
-		syn:        newSynGate(),
 	}, nil
 }
 
 func (s *Service[U]) UpdateUsers(userList []UserEntry[U]) {
 	userMap := make(map[[handshake.KeyIDLen]byte]userRecord[U], len(userList))
-	credentials := make([]handshake.Credential, 0, len(userList))
 	for _, user := range userList {
 		credential := handshake.NewCredential(user.Password)
 		userMap[credential.KeyID()] = userRecord[U]{
 			credential: credential,
 			user:       user.User,
 		}
-		credentials = append(credentials, credential)
 	}
 	s.usersAccess.Lock()
 	s.userMap = userMap
 	s.usersAccess.Unlock()
-	s.syn.setCredentials(credentials)
-}
-
-func (s *Service[U]) AdmitSyn(isn uint32, from netip.AddrPort) bool {
-	return s.syn.admit(isn, from, time.Now())
 }
 
 func (s *Service[U]) Lookup(keyID [handshake.KeyIDLen]byte) (handshake.Credential, bool) {
@@ -111,13 +101,10 @@ func (s *Service[U]) lookup(keyID [handshake.KeyIDLen]byte) (userRecord[U], bool
 	return entry, loaded
 }
 
-// Start serves sessions received on recvSocket and sends replies over
-// sendSocket. When sendSocket is nil the receive socket is used for both
-// directions.
-func (s *Service[U]) Start(recvSocket net.PacketConn, sendSocket net.PacketConn) error {
+func (s *Service[U]) Start(socket net.PacketConn) error {
 	deps := s.deps
 	deps.NewHandler = s.newHandler()
-	listener, err := engine.Listen(recvSocket, sendSocket, s, s.config, deps)
+	listener, err := engine.Listen(socket, s, s.config, deps)
 	if err != nil {
 		return err
 	}

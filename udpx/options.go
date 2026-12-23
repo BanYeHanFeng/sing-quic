@@ -1,44 +1,11 @@
 package udpx
 
 import (
-	"net"
 	"time"
 
 	"github.com/sagernet/sing-quic/udpx/engine"
-	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 )
-
-type TransportKind uint8
-
-const (
-	TransportUDP TransportKind = iota
-	TransportFakeTCP
-)
-
-func (k TransportKind) String() string {
-	if k == TransportFakeTCP {
-		return "fake_tcp"
-	}
-	return "udp"
-}
-
-func ParseTransportKind(value string) (TransportKind, error) {
-	switch value {
-	case "", "udp":
-		return TransportUDP, nil
-	case "fake_tcp":
-		return TransportFakeTCP, nil
-	default:
-		return 0, E.New("unknown transport ", value)
-	}
-}
-
-type FakeTCPOptions struct {
-	SourcePortMin uint16
-	SourcePortMax uint16
-	WrapSocket    func(net.PacketConn) (net.PacketConn, error)
-}
 
 type TransportOptions struct {
 	Logger      logger.Logger

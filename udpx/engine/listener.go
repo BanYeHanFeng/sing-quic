@@ -23,10 +23,8 @@ type ListenerStats struct {
 }
 
 type Listener struct {
-	recvSocket      net.PacketConn
-	sendSocket      net.PacketConn
-	recvIO          udpio.Conn
-	sendIO          udpio.Conn
+	socket          net.PacketConn
+	io              udpio.Conn
 	server          *handshake.Server
 	config          Config
 	deps            Dependencies
@@ -42,19 +40,11 @@ type Listener struct {
 	statsMalformed  atomic.Uint64
 	statsUnknownCID atomic.Uint64
 	tracer          *trace.Recorder
-	detachTracer    func()
 }
 
-// Listen accepts sessions arriving on recvSocket and answers over sendSocket.
-// When sendSocket is nil the receive socket is used for both directions.
-func Listen(recvSocket net.PacketConn, sendSocket net.PacketConn, verifier handshake.Verifier, config Config, deps Dependencies) (*Listener, error) {
-	if recvSocket == nil {
-		recvSocket = sendSocket
-	}
-	if sendSocket == nil {
-		sendSocket = recvSocket
-	}
-	if recvSocket == nil {
+// Listen accepts sessions arriving on socket and answers over it.
+func Listen(socket net.PacketConn, verifier handshake.Verifier, config Config, deps Dependencies) (*Listener, error) {
+	if socket == nil {
 		return nil, E.New("missing socket")
 	}
 	if deps.NewHandler == nil {
@@ -66,46 +56,28 @@ func Listen(recvSocket net.PacketConn, sendSocket net.PacketConn, verifier hands
 		verifier = handshake.NewMemoryVerifier()
 	}
 	ctx, cancel := context.WithCancelCause(context.Background())
-	recvIO := udpio.New(recvSocket)
-	sendIO := recvIO
-	if !sameSocket(recvSocket, sendSocket) {
-		sendIO = udpio.New(sendSocket)
-	}
 	listener := &Listener{
-		recvSocket: recvSocket,
-		sendSocket: sendSocket,
-		recvIO:     recvIO,
-		sendIO:     sendIO,
-		server:     handshake.NewServer(handshake.ServerOptions{Verifier: verifier, Features: handshake.SupportedFeatures()}),
-		config:     config,
-		deps:       deps,
-		ctx:        ctx,
-		cancel:     cancel,
-		conns:      make(map[wire.CID]*Conn),
-		rejected:   make(map[wire.CID]time.Time),
-		readDone:   make(chan struct{}),
+		socket:   socket,
+		io:       udpio.New(socket),
+		server:   handshake.NewServer(handshake.ServerOptions{Verifier: verifier, Features: handshake.SupportedFeatures()}),
+		config:   config,
+		deps:     deps,
+		ctx:      ctx,
+		cancel:   cancel,
+		conns:    make(map[wire.CID]*Conn),
+		rejected: make(map[wire.CID]time.Time),
+		readDone: make(chan struct{}),
 	}
 	listener.tracer = trace.New(deps.Trace, "server", "listener", deps.Logger)
 	if listener.tracer != nil {
-		detachRecv := attachListenerTracer(recvSocket, listener.tracer)
-		detachSend := func() {}
-		if !sameSocket(recvSocket, sendSocket) {
-			detachSend = attachListenerTracer(sendSocket, listener.tracer)
-		}
-		listener.detachTracer = func() {
-			detachRecv()
-			detachSend()
-		}
 		localAddress := ""
-		if addr := recvSocket.LocalAddr(); addr != nil {
+		if addr := socket.LocalAddr(); addr != nil {
 			localAddress = addr.String()
 		}
 		listener.tracer.Record("udpx:listener_started", trace.ListenerStarted{LocalAddress: localAddress})
 	}
-	listener.startReadLoop(recvSocket, recvIO, sameSocket(recvSocket, sendSocket))
-	if !sameSocket(recvSocket, sendSocket) {
-		listener.startReadLoop(sendSocket, sendIO, true)
-	}
+	listener.readers.Add(1)
+	go listener.readLoop()
 	go func() {
 		listener.readers.Wait()
 		close(listener.readDone)
@@ -118,7 +90,7 @@ func (l *Listener) Context() context.Context {
 }
 
 func (l *Listener) LocalAddr() net.Addr {
-	return l.recvSocket.LocalAddr()
+	return l.socket.LocalAddr()
 }
 
 func (l *Listener) HandshakeStats() handshake.ServerStats {
@@ -141,10 +113,7 @@ func (l *Listener) Close() error {
 func (l *Listener) shutdown(cause error) {
 	l.closeOnce.Do(func() {
 		l.cancel(cause)
-		_ = l.recvSocket.SetReadDeadline(time.Now())
-		if !sameSocket(l.recvSocket, l.sendSocket) {
-			_ = l.sendSocket.SetReadDeadline(time.Now())
-		}
+		_ = l.socket.SetReadDeadline(time.Now())
 		l.mu.Lock()
 		l.closed = true
 		conns := make([]*Conn, 0, len(l.conns))
@@ -158,10 +127,6 @@ func (l *Listener) shutdown(cause error) {
 		}
 		if l.tracer != nil {
 			l.tracer.Record("udpx:listener_closed", nil)
-			if l.detachTracer != nil {
-				l.detachTracer()
-				l.detachTracer = nil
-			}
 			l.tracer.Close()
 		}
 	})
@@ -172,19 +137,11 @@ type inboundRoute struct {
 	batch *inboundBatch
 }
 
-func (l *Listener) startReadLoop(socket net.PacketConn, io udpio.Conn, handshakeTransport bool) {
-	l.readers.Add(1)
-	go l.readLoop(io, handshakeTransport)
-}
-
-// readLoop serves one receive endpoint. handshakeTransport marks the socket the
-// server sends from: only there can a client hello arrive, because that is the
-// socket whose peer address the connection replies to.
-func (l *Listener) readLoop(io udpio.Conn, handshakeTransport bool) {
+func (l *Listener) readLoop() {
 	defer l.readers.Done()
 	routes := make([]inboundRoute, 0, 4)
 	for {
-		packet, err := io.ReadPacket()
+		packet, err := l.io.ReadPacket()
 		if err != nil {
 			l.releaseRoutes(routes)
 			if l.ctx.Err() != nil {
@@ -198,7 +155,7 @@ func (l *Listener) readLoop(io udpio.Conn, handshakeTransport bool) {
 		}
 		arrival := time.Now()
 		packet.ForEach(func(datagram []byte) {
-			l.dispatch(&routes, datagram, packet.Addr, arrival, io, handshakeTransport)
+			l.dispatch(&routes, datagram, packet.Addr, arrival)
 		})
 		packet.Release()
 		for _, route := range routes {
@@ -229,7 +186,7 @@ func traceSource(source net.Addr) string {
 	return source.String()
 }
 
-func (l *Listener) dispatch(routes *[]inboundRoute, datagram []byte, source net.Addr, arrival time.Time, sourceIO udpio.Conn, handshakeTransport bool) {
+func (l *Listener) dispatch(routes *[]inboundRoute, datagram []byte, source net.Addr, arrival time.Time) {
 	if len(datagram) == 0 {
 		l.statsMalformed.Add(1)
 		if l.tracer != nil {
@@ -238,12 +195,6 @@ func (l *Listener) dispatch(routes *[]inboundRoute, datagram []byte, source net.
 		return
 	}
 	if datagram[0]&0x80 != 0 {
-		if !handshakeTransport {
-			if l.tracer != nil {
-				l.tracer.Record("transport:packet_dropped", trace.PacketDropped{Source: traceSource(source), Length: len(datagram), Trigger: "wrong_transport"})
-			}
-			return
-		}
 		hello := make([]byte, len(datagram))
 		copy(hello, datagram)
 		l.handleHello(hello, source)
@@ -265,21 +216,20 @@ func (l *Listener) dispatch(routes *[]inboundRoute, datagram []byte, source net.
 		if l.tracer != nil {
 			l.tracer.Record("transport:packet_dropped", trace.PacketDropped{Source: traceSource(source), Length: len(datagram), Trigger: "unknown_cid"})
 		}
-		l.sendSessionReset(header.CID, source, sourceIO)
+		l.sendSessionReset(header.CID, source)
 		return
 	}
 	buffer := conn.acquireRecvBuffer(len(datagram))
 	raw := buffer.data
 	copy(raw, datagram)
 	l.routePacket(routes, conn, inboundPacket{
-		raw:          raw,
-		buffer:       buffer,
-		header:       header,
-		headerLen:    headerLen,
-		source:       source,
-		generation:   initialPathGeneration,
-		arrival:      arrival,
-		updateRemote: handshakeTransport,
+		raw:        raw,
+		buffer:     buffer,
+		header:     header,
+		headerLen:  headerLen,
+		source:     source,
+		generation: initialPathGeneration,
+		arrival:    arrival,
 	})
 }
 
@@ -306,12 +256,12 @@ func (l *Listener) routePacket(routes *[]inboundRoute, conn *Conn, packet inboun
 // session is gone, so it re-handshakes after one round trip instead of waiting
 // for its probe timeout. The reply is stateless and smaller than any packet
 // that can trigger it.
-func (l *Listener) sendSessionReset(cid wire.CID, source net.Addr, sourceIO udpio.Conn) {
+func (l *Listener) sendSessionReset(cid wire.CID, source net.Addr) {
 	packet, err := wire.AppendSessionReset(nil, cid)
 	if err != nil {
 		return
 	}
-	if _, err = sourceIO.WritePackets([]udpio.Packet{{Data: packet, Addr: source}}); err != nil {
+	if _, err = l.io.WritePackets([]udpio.Packet{{Data: packet, Addr: source}}); err != nil {
 		if l.ctx.Err() == nil {
 			l.deps.Logger.Debug("udpx: send session reset to ", source, " failed: ", err)
 			l.tracer.Record("udpx:failure", trace.FailureEvent{Operation: "session_reset", Target: source.String(), Reason: err.Error()})
@@ -345,7 +295,7 @@ func (l *Listener) handleHello(hello []byte, source net.Addr) {
 				l.tracer.Record("transport:packet_dropped", trace.PacketDropped{Source: source.String(), Length: len(hello), Trigger: "handshake_rejected"})
 				return
 			}
-			if _, writeErr := l.sendIO.WritePackets([]udpio.Packet{{Data: cached, Addr: source}}); writeErr != nil {
+			if _, writeErr := l.io.WritePackets([]udpio.Packet{{Data: cached, Addr: source}}); writeErr != nil {
 				if l.ctx.Err() == nil {
 					l.deps.Logger.Debug("udpx: resend server hello to ", source, " failed: ", writeErr)
 					l.tracer.Record("udpx:failure", trace.FailureEvent{Operation: "hello_resend", Target: source.String(), Reason: writeErr.Error()})
@@ -375,11 +325,10 @@ func (l *Listener) completeHandshake(serverHandshake *handshake.ServerHandshake,
 		return
 	}
 	path := &Path{
-		Send:       pathEndpoint{socket: l.sendSocket, io: l.sendIO},
-		Recv:       pathEndpoint{socket: l.recvSocket, io: l.recvIO},
+		socket:     l.socket,
+		io:         l.io,
 		Remote:     source,
 		Generation: initialPathGeneration,
-		Split:      !sameSocket(l.sendSocket, l.recvSocket),
 	}
 	conn := newConn(path, result, l.config, l.deps, false, nil)
 	l.tracer.Record("udpx:handshake_completed", trace.HandshakeEvent{
@@ -415,7 +364,7 @@ func (l *Listener) completeHandshake(serverHandshake *handshake.ServerHandshake,
 		conn.start()
 		return
 	}
-	if _, err = l.sendIO.WritePackets([]udpio.Packet{{Data: response, Addr: source}}); err != nil {
+	if _, err = l.io.WritePackets([]udpio.Packet{{Data: response, Addr: source}}); err != nil {
 		l.deps.Logger.Debug("udpx: write server hello to ", source, " failed: ", err)
 		l.tracer.Record("udpx:failure", trace.FailureEvent{Operation: "server_hello", Target: source.String(), Reason: err.Error()})
 		conn.abortWithCause(err)

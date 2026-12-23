@@ -12,7 +12,6 @@ const (
 	ipv4HeaderLen   = 20
 	ipv6HeaderLen   = 40
 	UDPHeaderLen    = 8
-	TCPHeaderLen    = 20
 )
 
 type PayloadLimiter interface {

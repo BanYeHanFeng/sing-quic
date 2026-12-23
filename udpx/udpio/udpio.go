@@ -21,10 +21,6 @@ type Releaser interface {
 	Release()
 }
 
-type Tracer interface {
-	Record(name string, data any)
-}
-
 type Packet struct {
 	Data        []byte
 	Addr        net.Addr
@@ -69,16 +65,10 @@ func New(conn net.PacketConn) Conn {
 	if direct, loaded := directConn(conn); loaded {
 		return direct
 	}
-	if !disablesPacketBatching(conn) {
-		if batched := newBatched(conn); batched != nil {
-			return batched
-		}
+	if batched := newBatched(conn); batched != nil {
+		return batched
 	}
 	return newPlain(conn)
-}
-
-type packetBatchingMarker interface {
-	DisablePacketBatching() bool
 }
 
 type upstreamProvider interface {
@@ -101,24 +91,6 @@ func directConn(conn net.PacketConn) (Conn, bool) {
 		conn = next
 	}
 	return nil, false
-}
-
-func disablesPacketBatching(conn net.PacketConn) bool {
-	for range 8 {
-		if marker, loaded := conn.(packetBatchingMarker); loaded && marker.DisablePacketBatching() {
-			return true
-		}
-		provider, loaded := conn.(upstreamProvider)
-		if !loaded {
-			return false
-		}
-		next, loaded := provider.Upstream().(net.PacketConn)
-		if !loaded {
-			return false
-		}
-		conn = next
-	}
-	return false
 }
 
 type plainConn struct {

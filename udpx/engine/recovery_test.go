@@ -50,7 +50,7 @@ func newRecoveryUnit(t *testing.T, deps Dependencies, config Config) *recoveryUn
 		Send:    sendCipher,
 		Recv:    recvCipher,
 	}
-	conn := newConn(buildPath(socket, nil, socket.remoteAddr, initialPathGeneration, false), result, config, deps, true, nil)
+	conn := newConn(buildPath(socket, socket.remoteAddr, initialPathGeneration, false), result, config, deps, true, nil)
 	conn.handler = newTestHandler()
 	return &recoveryUnit{conn: conn, socket: socket, decrypt: decrypt}
 }
@@ -439,9 +439,9 @@ func TestReorderThresholdAdaptsAndDecays(t *testing.T) {
 func TestPTOBackoffAndProbeSilence(t *testing.T) {
 	var newPathCalls int
 	unit := newRecoveryUnit(t, Dependencies{
-		NewPath: func() (net.PacketConn, net.PacketConn, net.Addr, error) {
+		NewPath: func() (net.PacketConn, net.Addr, error) {
 			newPathCalls++
-			return newMockPacketConn(nil, nil), nil, unitRemoteAddr(), nil
+			return newMockPacketConn(nil, nil), unitRemoteAddr(), nil
 		},
 	}, Config{})
 	c := unit.conn
@@ -875,7 +875,7 @@ func TestProbeTimeoutVirtualClock(t *testing.T) {
 		clientDeps: Dependencies{Clock: clientClock},
 	})
 	mock := newMockPacketConn(pair.clientSocket.LocalAddr(), pair.serverAddr)
-	if err := pair.client.SetPath(mock, nil, pair.serverAddr); err != nil {
+	if err := pair.client.SetPath(mock, pair.serverAddr); err != nil {
 		t.Fatal(err)
 	}
 	if err := pair.client.Ping(); err != nil {

@@ -130,10 +130,8 @@ type Dependencies struct {
 	Clock    Clock
 	Trace    TraceOptions
 	MTUCache *MTUCache
-	// NewPath dials a replacement path, returning the send and receive
-	// transports and the peer address. The receive transport may be nil when
-	// both directions share one socket.
-	NewPath    func() (sendSocket net.PacketConn, recvSocket net.PacketConn, remote net.Addr, err error)
+	// NewPath dials a replacement path, returning the socket and peer address.
+	NewPath    func() (socket net.PacketConn, remote net.Addr, err error)
 	NewHandler func(conn *Conn) Handler
 }
 
@@ -244,7 +242,6 @@ type Conn struct {
 	path                      atomic.Pointer[Path]
 	mtu                       atomic.Int64
 	tracer                    *trace.Recorder
-	detachTracer              func()
 	mtuState                  mtuState
 	pathChallenge             uint64
 	pathChallengeSet          bool
@@ -267,8 +264,6 @@ type Conn struct {
 	pathBlocked               bool
 	pathRetryAt               time.Time
 	pathRetryAttempts         int
-	downlinkProbePending      bool
-	downlinkProbeAt           time.Time
 	recoveryAttemptAt         time.Time
 	armedAt                   time.Time
 	activeStreams             int
@@ -383,12 +378,11 @@ const (
 )
 
 type request struct {
-	kind       requestKind
-	sendSocket net.PacketConn
-	recvSocket net.PacketConn
-	remote     net.Addr
-	waiter     *openWaiter
-	result     chan error
+	kind   requestKind
+	socket net.PacketConn
+	remote net.Addr
+	waiter *openWaiter
+	result chan error
 }
 
 func (r request) respond(err error) {
@@ -460,9 +454,6 @@ func newConn(path *Path, result *handshake.Result, config Config, deps Dependenc
 	if period := c.keepAlivePeriod(); period > 0 {
 		c.keepAliveAt = c.lastHeard.Add(period)
 	}
-	if initiator && path.Split {
-		c.downlinkProbeAt = c.lastHeard.Add(c.downlinkProbeInterval())
-	}
 	role := "server"
 	groupID := result.PeerID
 	if initiator {
@@ -473,9 +464,6 @@ func newConn(path *Path, result *handshake.Result, config Config, deps Dependenc
 		tracer = trace.New(deps.Trace, role, cidHex(groupID), deps.Logger)
 	}
 	c.tracer = tracer
-	if c.tracer != nil {
-		c.detachTracer = attachPathTracer(path, remote, initiator, c.tracer)
-	}
 	c.traceConnectionStarted(role, result, remote, mtu)
 	c.logDebug("connection up local=", c.logTag, " client=", initiator, " remote=", remote, " mtu=", mtu)
 	return c
@@ -494,11 +482,8 @@ func (c *Conn) LocalAddr() net.Addr {
 	if path == nil {
 		return nil
 	}
-	if path.Send.socket != nil {
-		return path.Send.socket.LocalAddr()
-	}
-	if path.Recv.socket != nil {
-		return path.Recv.socket.LocalAddr()
+	if path.socket != nil {
+		return path.socket.LocalAddr()
 	}
 	return nil
 }
@@ -674,17 +659,11 @@ func (c *Conn) Ping() error {
 	return c.postRequest(request{kind: requestPing})
 }
 
-func (c *Conn) SetPath(sendSocket net.PacketConn, recvSocket net.PacketConn, remote net.Addr) error {
-	if sendSocket == nil {
-		sendSocket = recvSocket
-	}
-	if recvSocket == nil {
-		recvSocket = sendSocket
-	}
-	if sendSocket == nil && remote == nil {
+func (c *Conn) SetPath(socket net.PacketConn, remote net.Addr) error {
+	if socket == nil && remote == nil {
 		return nil
 	}
-	return c.postRequest(request{kind: requestSetPath, sendSocket: sendSocket, recvSocket: recvSocket, remote: remote})
+	return c.postRequest(request{kind: requestSetPath, socket: socket, remote: remote})
 }
 
 func (c *Conn) postRequest(req request) error {
@@ -799,13 +778,6 @@ func (c *Conn) nextDeadline(now time.Time) time.Time {
 		consider(c.pathRetryAt)
 	}
 	if !c.writeBusy {
-		if c.initiator && c.path.Load().Split && !c.pathSendBlocked(now) {
-			if c.downlinkProbePending {
-				consider(now)
-			} else if !c.downlinkProbeAt.IsZero() {
-				consider(c.downlinkProbeAt)
-			}
-		}
 		if deadline := c.rx.nextDeadline(); !deadline.IsZero() {
 			consider(deadline)
 		}
@@ -998,9 +970,6 @@ func (c *Conn) flush(now time.Time) {
 		return
 	}
 	c.pacingWakeAt = time.Time{}
-	if c.downlinkProbeDue(path, now) && c.sendDownlinkProbe(path, now) {
-		return
-	}
 	allowNewData := c.cc.CanSend(c.inFlight.bytes)
 	if pacingWait := c.cc.PacingWait(now); pacingWait > 0 {
 		allowNewData = false
@@ -1043,51 +1012,7 @@ func (c *Conn) flush(now time.Time) {
 		return
 	}
 	c.writeBusy = true
-	c.writeCh <- writeBatch{path: path, io: path.Send.io, packets: builder.packets, sent: builder.metas}
-}
-
-// downlinkProbeDue reports whether a split client should register its receive
-// transport with the server: immediately after a path change, then periodically
-// to refresh the transport mapping.
-func (c *Conn) downlinkProbeDue(path *Path, now time.Time) bool {
-	if !c.initiator || !path.Split {
-		return false
-	}
-	if c.downlinkProbePending {
-		return true
-	}
-	return !c.downlinkProbeAt.IsZero() && !now.Before(c.downlinkProbeAt)
-}
-
-func (c *Conn) downlinkProbeInterval() time.Duration {
-	if period := c.keepAlivePeriod(); period > 0 {
-		return period
-	}
-	return c.config.IdleTimeout / 2
-}
-
-// sendDownlinkProbe sends an ack-eliciting probe over the receive transport.
-// Its source address is what the server records as this path's reply address.
-func (c *Conn) sendDownlinkProbe(path *Path, now time.Time) bool {
-	payload := wire.AppendPing(nil)
-	packetNumber := c.sendPN
-	packet, meta, err := c.sealPacket(path, packetNumber, payload)
-	if err != nil {
-		c.logDebug("build downlink probe: ", err)
-		c.downlinkProbePending = false
-		c.downlinkProbeAt = now.Add(c.downlinkProbeInterval())
-		return false
-	}
-	meta.trace = c.traceFrames(payload)
-	meta.ackEliciting = true
-	c.sendPN++
-	c.statsPingsSent.Add(1)
-	c.trackSentPacket(meta, now)
-	c.downlinkProbePending = false
-	c.downlinkProbeAt = now.Add(c.downlinkProbeInterval())
-	c.writeBusy = true
-	c.writeCh <- writeBatch{path: path, io: path.Recv.io, packets: []udpio.Packet{packet}, sent: []sentMeta{meta}}
-	return true
+	c.writeCh <- writeBatch{path: path, io: path.io, packets: builder.packets, sent: builder.metas}
 }
 
 func (c *Conn) hasPendingSend() bool {
@@ -1193,7 +1118,7 @@ func (c *Conn) sendFrames(frames []pendingFrame) (sentPing bool, sentClose bool,
 		return sentPing, sentClose, false
 	}
 	c.writeBusy = true
-	c.writeCh <- writeBatch{path: path, io: path.Send.io, packets: packets, sent: metas}
+	c.writeCh <- writeBatch{path: path, io: path.io, packets: packets, sent: metas}
 	return sentPing, sentClose, true
 }
 
@@ -1362,7 +1287,7 @@ func (c *Conn) handleRequest(req request, now time.Time) {
 		c.pingPending = true
 		req.respond(nil)
 	case requestSetPath:
-		err := c.applySetPath(req.sendSocket, req.recvSocket, req.remote, true, now)
+		err := c.applySetPath(req.socket, req.remote, true, now)
 		req.respond(err)
 	case requestOpenStream:
 		c.handleOpenStreamRequest(req, now)
@@ -1565,7 +1490,7 @@ func (c *Conn) processPayload(traceFrames *[]trace.Frame, packet *inboundPacket,
 		c.handleProtocolError(fmt.Errorf("decode frames: %w", err), now)
 		return
 	}
-	if packet.updateRemote && !sameAddr(c.path.Load().Remote, packet.source) {
+	if !sameAddr(c.path.Load().Remote, packet.source) {
 		c.updateRemote(packet.source, now)
 	}
 	if closeFrame != nil {
@@ -1637,10 +1562,6 @@ func (c *Conn) finalize() {
 	c.recvCipher.Store(nil)
 	c.traceConnectionClosed(cause)
 	c.logDebug("connection closed: ", cause)
-	if c.detachTracer != nil {
-		c.detachTracer()
-		c.detachTracer = nil
-	}
 	c.tracer.Close()
 	if c.onClose != nil {
 		c.onClose()

@@ -13,16 +13,9 @@ import (
 
 const handshakeBufferSize = 4096
 
-// Dial opens a session over the given transports. When recvSocket is nil the
-// send socket is used for both directions.
-func Dial(ctx context.Context, sendSocket net.PacketConn, recvSocket net.PacketConn, remote net.Addr, credential handshake.Credential, config Config, deps Dependencies) (*Conn, error) {
-	if sendSocket == nil {
-		sendSocket = recvSocket
-	}
-	if recvSocket == nil {
-		recvSocket = sendSocket
-	}
-	if sendSocket == nil {
+// Dial opens a session over the given socket.
+func Dial(ctx context.Context, socket net.PacketConn, remote net.Addr, credential handshake.Credential, config Config, deps Dependencies) (*Conn, error) {
+	if socket == nil {
 		return nil, E.New("missing socket")
 	}
 	if remote == nil {
@@ -41,24 +34,19 @@ func Dial(ctx context.Context, sendSocket net.PacketConn, recvSocket net.PacketC
 		return nil, err
 	}
 	defer clientHandshake.Close()
-	initialPath := buildPath(sendSocket, recvSocket, remote, initialPathGeneration, true)
+	initialPath := buildPath(socket, remote, initialPathGeneration, true)
 	tracer := trace.New(deps.Trace, "client", cidHex(clientHandshake.LocalID()), deps.Logger)
-	detachTracer := func() {}
-	if tracer != nil {
-		detachTracer = attachPathTracer(initialPath, remote, true, tracer)
-	}
 	if tracer != nil {
 		tracer.Record("udpx:handshake_started", trace.HandshakeEvent{
 			Remote:  remote.String(),
 			LocalID: cidHex(clientHandshake.LocalID()),
 		})
 	}
-	result, pending, err := runClientHandshake(ctx, recvSocket, remote, clientHandshake, tracer)
+	result, pending, err := runClientHandshake(ctx, socket, remote, clientHandshake, tracer)
 	if err != nil {
 		if tracer != nil {
 			tracer.Record("udpx:handshake_failed", trace.HandshakeFailed{Remote: remote.String(), Reason: err.Error()})
 		}
-		detachTracer()
 		tracer.Close()
 		return nil, err
 	}
@@ -70,20 +58,15 @@ func Dial(ctx context.Context, sendSocket net.PacketConn, recvSocket net.PacketC
 			tracer.Record("udpx:handshake_failed", trace.HandshakeFailed{Remote: remote.String(), Reason: rejected.Error()})
 		}
 		c.cancel(rejected)
-		if c.detachTracer != nil {
-			c.detachTracer()
-			c.detachTracer = nil
-		}
 		tracer.Close()
 		initialPath.closeOwnedSockets()
 		return nil, rejected
 	}
 	c.handler = handler
 	path := c.path.Load()
-	updateRemote := !path.Split
 	batch := acquireInboundBatch()
 	for _, packet := range pending {
-		c.decodeInbound(batch, path, packet, remote, c.clock.Now(), updateRemote)
+		c.decodeInbound(batch, path, packet, remote, c.clock.Now())
 	}
 	if len(batch.packets) > 0 {
 		c.deliverInboundBatch(batch)
@@ -94,10 +77,7 @@ func Dial(ctx context.Context, sendSocket net.PacketConn, recvSocket net.PacketC
 	return c, nil
 }
 
-// runClientHandshake exchanges the handshake on the receive transport of the
-// path. That socket is where the server sends replies, and the client's
-// handshake packets open the reverse transport mapping before the server
-// learns that address.
+// runClientHandshake exchanges the handshake over the transport socket.
 func runClientHandshake(ctx context.Context, socket net.PacketConn, remote net.Addr, clientHandshake *handshake.ClientHandshake, tracer *trace.Recorder) (*handshake.Result, [][]byte, error) {
 	if err := socket.SetReadDeadline(time.Time{}); err != nil {
 		return nil, nil, E.Cause(err, "clear handshake read deadline")

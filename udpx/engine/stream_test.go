@@ -818,6 +818,6 @@ func newUnitConn(t *testing.T, initiator bool) *Conn {
 		Recv:    recvCipher,
 	}
 	deps := Dependencies{}
-	conn := newConn(buildPath(socket, nil, socket.remoteAddr, initialPathGeneration, true), result, Config{}, deps, initiator, nil)
+	conn := newConn(buildPath(socket, socket.remoteAddr, initialPathGeneration, true), result, Config{}, deps, initiator, nil)
 	return conn
 }
