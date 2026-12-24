@@ -260,6 +260,7 @@ type Conn struct {
 	probeConfig               PathProbeConfig
 	probeEnabled              bool
 	pathProbeSeq              uint64
+	probeRound                uint64
 	pathProbeNextAt           time.Time
 	pendingProbes             map[uint64]pendingPathProbe
 	probeResponses            chan pathProbeResponse
@@ -270,7 +271,7 @@ type Conn struct {
 	pendingOffers             int
 	offerRetryAt              time.Time
 	offerBackoff              time.Duration
-	migrateConfirm            int
+	migrateConfirmAt          time.Time
 	migrateLastAt             time.Time
 	mtu                       atomic.Int64
 	tracer                    *trace.Recorder

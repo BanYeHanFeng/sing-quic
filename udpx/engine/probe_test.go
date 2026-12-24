@@ -121,44 +121,85 @@ func TestListenerEchoesPathProbe(t *testing.T) {
 
 func TestProbeBetterDecision(t *testing.T) {
 	cases := []struct {
-		name      string
-		active    pathProbeStats
-		candidate pathProbeStats
-		want      bool
+		name string
+		pair probePair
+		want bool
 	}{
 		{
-			name:      "much better candidate",
-			active:    pathProbeStats{samples: 60, lost: 30},
-			candidate: pathProbeStats{samples: 60, lost: 7},
-			want:      true,
+			name: "clear improvement",
+			pair: probePair{samples: 120, activeOnly: 12, activeLost: 12},
+			want: true,
 		},
 		{
-			name:      "same loss",
-			active:    pathProbeStats{samples: 60, lost: 12},
-			candidate: pathProbeStats{samples: 60, lost: 12},
-			want:      false,
+			name: "borderline evidence",
+			pair: probePair{samples: 60, activeOnly: 6, activeLost: 6},
+			want: false,
 		},
 		{
-			name:      "small improvement",
-			active:    pathProbeStats{samples: 60, lost: 14},
-			candidate: pathProbeStats{samples: 60, lost: 11},
-			want:      false,
+			name: "significant but below minimum improvement",
+			pair: probePair{samples: 300, activeOnly: 21, activeLost: 21},
+			want: false,
 		},
 		{
-			name:      "worse candidate",
-			active:    pathProbeStats{samples: 60, lost: 12},
-			candidate: pathProbeStats{samples: 60, lost: 30},
-			want:      false,
+			name: "common mode loss",
+			pair: probePair{samples: 120, activeLost: 24, candidateLost: 24},
+			want: false,
+		},
+		{
+			name: "worse candidate",
+			pair: probePair{samples: 120, candidateOnly: 12, candidateLost: 12},
+			want: false,
 		},
 	}
 	for _, testCase := range cases {
-		active := testCase.active
-		candidate := testCase.candidate
-		active.loss = float64(active.lost) / float64(active.samples)
-		candidate.loss = float64(candidate.lost) / float64(candidate.samples)
-		if got := probeBetter(active, candidate); got != testCase.want {
+		if got := probeBetter(testCase.pair); got != testCase.want {
 			t.Fatalf("%s: got %v, want %v", testCase.name, got, testCase.want)
 		}
+	}
+	good := probePair{samples: 120, activeLost: 12, candidateLost: 1, activeOnly: 11, candidateOnly: 0}
+	if good.activeLoss() != 0.1 || good.candidateLoss() != 1.0/120 || good.improvement() != 11.0/120 {
+		t.Fatalf("unexpected pair rates: %+v", good)
+	}
+	if !good.significant() {
+		t.Fatal("a candidate winning 11 discordant rounds against 0 was not significant")
+	}
+}
+
+func TestProbePairsMatchesRounds(t *testing.T) {
+	now := time.Now()
+	conn := &Conn{probeConfig: PathProbeConfig{
+		Candidates: 1,
+		Interval:   100 * time.Millisecond,
+		Timeout:    time.Second,
+		Window:     time.Second,
+		Cooldown:   time.Second,
+	}.withDefaults()}
+	active := &pathEntry{}
+	candidate := &pathEntry{}
+	for round := uint64(1); round <= 20; round++ {
+		active.probeResults = append(active.probeResults, probeResult{
+			round:  round,
+			sentAt: now.Add(-time.Duration(20-round) * 50 * time.Millisecond),
+			ok:     round != 3 && round != 5,
+		})
+	}
+	for round := uint64(2); round <= 20; round++ {
+		candidate.probeResults = append(candidate.probeResults, probeResult{
+			round:  round,
+			sentAt: now.Add(-time.Duration(20-round) * 50 * time.Millisecond),
+			ok:     round != 2,
+		})
+	}
+	pair, ok := conn.probePairs(active, candidate, now)
+	if !ok {
+		t.Fatal("pair was not evaluated")
+	}
+	if pair.samples != 19 || pair.activeLost != 2 || pair.candidateLost != 1 ||
+		pair.activeOnly != 2 || pair.candidateOnly != 1 {
+		t.Fatalf("unexpected paired stats: %+v", pair)
+	}
+	if stale, ok := conn.probePairs(active, candidate, now.Add(time.Minute)); ok {
+		t.Fatalf("stale probes were paired: %+v", stale)
 	}
 }
 

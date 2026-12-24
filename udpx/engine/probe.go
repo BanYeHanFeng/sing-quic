@@ -11,14 +11,13 @@ import (
 
 const (
 	defaultPathProbeCandidates = 8
-	defaultPathProbeInterval   = 250 * time.Millisecond
+	defaultPathProbeInterval   = 125 * time.Millisecond
 	defaultPathProbeTimeout    = time.Second
 	defaultPathProbeWindow     = 15 * time.Second
 	defaultPathProbeCooldown   = 10 * time.Second
 
-	pathProbeZThreshold      = 3.5
+	pathProbeZThreshold      = 3.0
 	pathProbeMinImprovement  = 0.08
-	pathProbeConfirmations   = 2
 	pathProbeMaxPendingOffer = 2
 	pathProbeOfferBackoffMin = time.Second
 	pathProbeOfferBackoffMax = 30 * time.Second
@@ -77,6 +76,13 @@ func (c PathProbeConfig) minSamples() int {
 	return samples
 }
 
+// confirmDuration is how long a candidate must stay better before the active
+// path is replaced. Two evaluations a tick apart share almost every sample of
+// the sliding window, so the confirmation has to span time, not ticks.
+func (c PathProbeConfig) confirmDuration() time.Duration {
+	return c.Window / 4
+}
+
 func (c PathProbeConfig) candidateLifetime(id uint64) time.Duration {
 	base := 2 * c.Window
 	if base <= 0 {
@@ -91,6 +97,7 @@ func (c PathProbeConfig) candidateLifetime(id uint64) time.Duration {
 }
 
 type probeResult struct {
+	round  uint64
 	sentAt time.Time
 	ok     bool
 	rtt    time.Duration
@@ -105,6 +112,7 @@ type pathProbeStats struct {
 
 type pendingPathProbe struct {
 	entry  *pathEntry
+	round  uint64
 	sentAt time.Time
 }
 
@@ -171,7 +179,7 @@ func (c *Conn) handlePathProbeResponse(res pathProbeResponse, now time.Time) {
 	if rtt < 0 {
 		rtt = 0
 	}
-	c.recordProbeResult(pending.entry, probeResult{sentAt: pending.sentAt, ok: true, rtt: rtt})
+	c.recordProbeResult(pending.entry, probeResult{round: pending.round, sentAt: pending.sentAt, ok: true, rtt: rtt})
 }
 
 func (c *Conn) recordProbeResult(entry *pathEntry, result probeResult) {
@@ -203,7 +211,7 @@ func (c *Conn) expirePathProbes(now time.Time) {
 			continue
 		}
 		delete(c.pendingProbes, nonce)
-		c.recordProbeResult(pending.entry, probeResult{sentAt: pending.sentAt})
+		c.recordProbeResult(pending.entry, probeResult{round: pending.round, sentAt: pending.sentAt})
 	}
 }
 
@@ -221,6 +229,7 @@ func (c *Conn) pruneProbeResults(now time.Time) {
 }
 
 func (c *Conn) sendPathProbes(now time.Time) {
+	c.probeRound++
 	for _, entry := range c.entries {
 		if entry.remote == nil {
 			continue
@@ -232,7 +241,7 @@ func (c *Conn) sendPathProbes(now time.Time) {
 		}
 		select {
 		case c.probeWrites <- pathProbeWrite{entry: entry, data: packet, addr: entry.remote}:
-			c.pendingProbes[nonce] = pendingPathProbe{entry: entry, sentAt: now}
+			c.pendingProbes[nonce] = pendingPathProbe{entry: entry, round: c.probeRound, sentAt: now}
 			c.statsPathProbesSent.Add(1)
 		default:
 		}
@@ -409,9 +418,95 @@ func (c *Conn) probeStats(entry *pathEntry, now time.Time) (pathProbeStats, bool
 	return stats, true
 }
 
-func (c *Conn) bestCandidate(active *pathEntry, now time.Time) (*pathEntry, pathProbeStats, bool) {
+// probePair is the paired outcome of an active path against a candidate:
+// only probe rounds answered by both paths are compared, so loss bursts that
+// hit every path at once cancel out and the sample size is the number of
+// matched rounds instead of two independent counts.
+type probePair struct {
+	samples       int
+	activeLost    int
+	candidateLost int
+	activeOnly    int
+	candidateOnly int
+	rttSum        time.Duration
+	rttCount      int
+}
+
+func (p probePair) activeLoss() float64 {
+	return float64(p.activeLost) / float64(p.samples)
+}
+
+func (p probePair) candidateLoss() float64 {
+	return float64(p.candidateLost) / float64(p.samples)
+}
+
+func (p probePair) improvement() float64 {
+	return float64(p.activeOnly-p.candidateOnly) / float64(p.samples)
+}
+
+func (p probePair) rtt() time.Duration {
+	if p.rttCount == 0 {
+		return 0
+	}
+	return p.rttSum / time.Duration(p.rttCount)
+}
+
+// significant reports whether the candidate won significantly more matched
+// rounds than it lost, using McNemar's test on the discordant pairs.
+func (p probePair) significant() bool {
+	discordant := p.activeOnly + p.candidateOnly
+	if p.activeOnly <= p.candidateOnly || discordant == 0 {
+		return false
+	}
+	return float64(p.activeOnly-p.candidateOnly)/math.Sqrt(float64(discordant)) >= pathProbeZThreshold
+}
+
+func (c *Conn) probePairs(active *pathEntry, candidate *pathEntry, now time.Time) (probePair, bool) {
+	if active == nil || candidate == nil || candidate == active {
+		return probePair{}, false
+	}
+	cutoff := now.Add(-c.probeConfig.Window)
+	activeRounds := make(map[uint64]bool, len(active.probeResults))
+	for _, result := range active.probeResults {
+		if !result.sentAt.Before(cutoff) {
+			activeRounds[result.round] = result.ok
+		}
+	}
+	var pair probePair
+	for _, result := range candidate.probeResults {
+		if result.sentAt.Before(cutoff) {
+			continue
+		}
+		activeOK, matched := activeRounds[result.round]
+		if !matched {
+			continue
+		}
+		pair.samples++
+		if !activeOK {
+			pair.activeLost++
+		}
+		if !result.ok {
+			pair.candidateLost++
+			if activeOK {
+				pair.candidateOnly++
+			}
+			continue
+		}
+		if !activeOK {
+			pair.activeOnly++
+		}
+		pair.rttSum += result.rtt
+		pair.rttCount++
+	}
+	if pair.samples < c.probeConfig.minSamples() {
+		return probePair{}, false
+	}
+	return pair, true
+}
+
+func (c *Conn) bestCandidate(active *pathEntry, now time.Time) (*pathEntry, probePair, bool) {
 	var best *pathEntry
-	var bestStats pathProbeStats
+	var bestPair probePair
 	for _, entry := range c.entries {
 		if entry == active {
 			continue
@@ -419,65 +514,64 @@ func (c *Conn) bestCandidate(active *pathEntry, now time.Time) (*pathEntry, path
 		if !entry.expiresAt.IsZero() && !now.Before(entry.expiresAt) {
 			continue
 		}
-		stats, ok := c.probeStats(entry, now)
+		pair, ok := c.probePairs(active, entry, now)
 		if !ok {
 			continue
 		}
-		if best == nil || stats.loss < bestStats.loss-1e-9 ||
-			(math.Abs(stats.loss-bestStats.loss) <= 1e-9 && stats.rtt < bestStats.rtt) {
+		if best == nil || betterProbePair(pair, bestPair) {
 			best = entry
-			bestStats = stats
+			bestPair = pair
 		}
 	}
-	return best, bestStats, best != nil
+	return best, bestPair, best != nil
 }
 
-func probeBetter(active, candidate pathProbeStats) bool {
-	improvement := active.loss - candidate.loss
-	if improvement < pathProbeMinImprovement {
+func betterProbePair(pair probePair, best probePair) bool {
+	switch {
+	case pair.candidateLoss() < best.candidateLoss()-1e-9:
+		return true
+	case pair.candidateLoss() > best.candidateLoss()+1e-9:
+		return false
+	case pair.improvement() > best.improvement()+1e-9:
+		return true
+	case pair.improvement() < best.improvement()-1e-9:
 		return false
 	}
-	pooled := float64(active.lost+candidate.lost) / float64(active.samples+candidate.samples)
-	if pooled <= 0 || pooled >= 1 {
-		return false
-	}
-	standardError := math.Sqrt(pooled * (1 - pooled) * (1/float64(active.samples) + 1/float64(candidate.samples)))
-	if standardError <= 0 {
-		return false
-	}
-	return improvement/standardError >= pathProbeZThreshold
+	return pair.rtt() < best.rtt()
+}
+
+func probeBetter(pair probePair) bool {
+	return pair.improvement() >= pathProbeMinImprovement && pair.significant()
 }
 
 func (c *Conn) evaluatePath(now time.Time) {
 	active := c.activeEntry()
 	if active == nil {
-		c.migrateConfirm = 0
+		c.migrateConfirmAt = time.Time{}
 		return
 	}
 	if !c.migrateLastAt.IsZero() && now.Sub(c.migrateLastAt) < c.probeConfig.Cooldown {
-		c.migrateConfirm = 0
+		c.migrateConfirmAt = time.Time{}
 		return
 	}
-	activeStats, ok := c.probeStats(active, now)
-	if !ok {
-		c.migrateConfirm = 0
+	best, bestPair, ok := c.bestCandidate(active, now)
+	if !ok || !probeBetter(bestPair) {
+		c.migrateConfirmAt = time.Time{}
 		return
 	}
-	best, bestStats, ok := c.bestCandidate(active, now)
-	if !ok || !probeBetter(activeStats, bestStats) {
-		c.migrateConfirm = 0
+	if c.migrateConfirmAt.IsZero() {
+		c.migrateConfirmAt = now
 		return
 	}
-	c.migrateConfirm++
-	if c.migrateConfirm < pathProbeConfirmations {
+	if now.Sub(c.migrateConfirmAt) < c.probeConfig.confirmDuration() {
 		return
 	}
-	c.migrateConfirm = 0
-	c.logDebug("migrating to best path remote=", best.remote, " loss ", activeStats.loss, " -> ", bestStats.loss)
+	c.migrateConfirmAt = time.Time{}
+	c.logDebug("migrating to best path remote=", best.remote, " loss ", bestPair.activeLoss(), " -> ", bestPair.candidateLoss())
 	if err := c.applySetPathWithReason(best.socket, best.remote, true, now, "probe_best"); err != nil {
 		return
 	}
 	c.migrateLastAt = now
 	c.statsPathMigrations.Add(1)
-	c.tracePathProbeMigrated(best.remote, activeStats.loss, bestStats.loss)
+	c.tracePathProbeMigrated(best.remote, bestPair.activeLoss(), bestPair.candidateLoss())
 }
