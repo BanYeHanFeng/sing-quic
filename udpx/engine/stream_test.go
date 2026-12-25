@@ -821,3 +821,60 @@ func newUnitConn(t *testing.T, initiator bool) *Conn {
 	conn := newConn(buildPath(socket, socket.remoteAddr, initialPathGeneration, true), result, Config{}, deps, initiator, nil)
 	return conn
 }
+
+func prepareQueuedStreamSend(t *testing.T, conn *Conn, written, sent int) *Stream {
+	t.Helper()
+	stream := conn.allocateStream(conn.clock.Now())
+	if allowed := conn.reserveSendData(uint64(written)); allowed != uint64(written) {
+		t.Fatalf("reserved %d bytes of connection credit, want %d", allowed, written)
+	}
+	stream.mu.Lock()
+	stream.appendSendLocked(make([]byte, written))
+	stream.markSentLocked(0, uint64(sent))
+	stream.mu.Unlock()
+	return stream
+}
+
+func TestStreamPeerResetReturnsUnsentConnectionCredit(t *testing.T) {
+	conn := newUnitConn(t, true)
+	defer conn.Close()
+	const (
+		written = 300 << 10
+		sent    = 100 << 10
+	)
+	stream := prepareQueuedStreamSend(t, conn, written, sent)
+	if conn.sendDataUsed != written {
+		t.Fatalf("connection credit usage is %d, want %d", conn.sendDataUsed, written)
+	}
+	if _, err := stream.resetFromPeer(0); err != nil {
+		t.Fatalf("peer reset: %v", err)
+	}
+	if conn.sendDataUsed != sent {
+		t.Fatalf("connection credit usage is %d after peer reset, want %d", conn.sendDataUsed, sent)
+	}
+	if _, err := stream.Write([]byte("x")); !errors.Is(err, ErrStreamReset) {
+		t.Fatalf("write after peer reset returned %v", err)
+	}
+	if conn.sendDataUsed != sent {
+		t.Fatalf("rejected write changed connection credit usage to %d", conn.sendDataUsed)
+	}
+}
+
+func TestStreamLocalResetAdvertisesSentOffsetAndReturnsUnsentCredit(t *testing.T) {
+	conn := newUnitConn(t, true)
+	defer conn.Close()
+	const (
+		written = 300 << 10
+		sent    = 100 << 10
+	)
+	stream := prepareQueuedStreamSend(t, conn, written, sent)
+	if err := stream.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if stream.resetOffset != sent {
+		t.Fatalf("reset final offset is %d, want the sent offset %d", stream.resetOffset, sent)
+	}
+	if conn.sendDataUsed != sent {
+		t.Fatalf("connection credit usage is %d after local reset, want %d", conn.sendDataUsed, sent)
+	}
+}

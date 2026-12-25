@@ -359,3 +359,42 @@ func TestIsGSOError(t *testing.T) {
 		t.Fatal("no error was reported as a segmentation failure")
 	}
 }
+
+func TestConnectedSendIgnoresDestination(t *testing.T) {
+	receiver := listenPacket(t)
+	other := listenPacket(t)
+	receiverAddr, isUDPAddr := receiver.LocalAddr().(*net.UDPAddr)
+	if !isUDPAddr {
+		t.Fatalf("local address is %T", receiver.LocalAddr())
+	}
+	connected, err := net.DialUDP("udp", nil, receiverAddr)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer connected.Close()
+	senderConn := New(connected)
+	if senderConn == nil {
+		t.Fatal("udpio did not wrap the connected socket")
+	}
+	payload := []byte("connected send keeps the peer mapping")
+	if _, err = senderConn.WritePackets([]Packet{{Data: payload, Addr: other.LocalAddr()}}); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err = receiver.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatalf("set deadline: %v", err)
+	}
+	buffer := make([]byte, 2048)
+	read, _, err := receiver.ReadFrom(buffer)
+	if err != nil {
+		t.Fatalf("connected peer did not receive the datagram: %v", err)
+	}
+	if !bytes.Equal(buffer[:read], payload) {
+		t.Fatal("payload mismatch")
+	}
+	if err = other.SetReadDeadline(time.Now().Add(200 * time.Millisecond)); err != nil {
+		t.Fatalf("set deadline: %v", err)
+	}
+	if _, _, err = other.ReadFrom(buffer); err == nil {
+		t.Fatal("datagram was sent to the explicit destination instead of the connected peer")
+	}
+}

@@ -329,6 +329,19 @@ func (c *Conn) reserveSendData(limit uint64) uint64 {
 	return allowed
 }
 
+// releaseSendData returns connection-level credit reserved by a Write whose
+// data is discarded before ever reaching the wire, so discarded streams do
+// not permanently exhaust the peer's MAX_DATA window.
+func (c *Conn) releaseSendData(n uint64) {
+	if n == 0 {
+		return
+	}
+	c.sendFlowMu.Lock()
+	c.sendDataUsed -= n
+	c.sendFlowMu.Unlock()
+	c.sendDataNote.notify()
+}
+
 func (c *Conn) handleStreamError(err error, now time.Time) {
 	if errors.Is(err, ErrFlowControlError) {
 		c.handleFlowControlError(err, now)

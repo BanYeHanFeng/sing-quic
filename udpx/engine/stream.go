@@ -781,7 +781,7 @@ func (s *Stream) Close() error {
 }
 
 func (s *Stream) resetPendingLocked() {
-	s.resetOffset = s.sendOffset
+	s.resetOffset = s.sentOffset
 	s.resetCode = wireErrorCodeStreamReset
 	s.resetSent = false
 }
@@ -794,6 +794,10 @@ func (s *Stream) discardSendLocked() {
 	s.sendChunks = nil
 	s.sentRanges = nil
 	s.retransmit = nil
+	if unsent := s.sendOffset - s.sentOffset; unsent > 0 {
+		s.sendOffset = s.sentOffset
+		s.conn.releaseSendData(unsent)
+	}
 	s.sentOffset = s.sendOffset
 	s.ackedOffset = s.sendOffset
 }
@@ -937,6 +941,7 @@ func (s *Stream) resetFromPeer(finalOffset uint64) (int, error) {
 	s.resetReceived = true
 	s.resetRecvOffset = finalOffset
 	s.discardUnreadLocked()
+	s.discardSendLocked()
 	s.endLocked(ErrStreamReset)
 	s.maybeDoneLocked()
 	s.mu.Unlock()

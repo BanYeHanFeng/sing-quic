@@ -28,6 +28,7 @@ const (
 
 type batchedConn struct {
 	net.PacketConn
+	connected    bool
 	raw          syscall.RawConn
 	gso          bool
 	gro          bool
@@ -74,19 +75,23 @@ func newBatched(conn net.PacketConn) Conn {
 	c := &batchedConn{PacketConn: conn, raw: raw, receive: make([]byte, maxReceiveSize)}
 	c.writeFn = c.write
 	c.readFn = c.read
-	var gso, gro bool
+	var gso, gro, connected bool
 	err = raw.Control(func(fd uintptr) {
 		setBuffer(int(fd), unix.SO_RCVBUF, unix.SO_RCVBUFFORCE, desiredReceiveBuffer)
 		setBuffer(int(fd), unix.SO_SNDBUF, unix.SO_SNDBUFFORCE, desiredSendBuffer)
 		_, gsoErr := unix.GetsockoptInt(int(fd), unix.IPPROTO_UDP, unix.UDP_SEGMENT)
 		gso = gsoErr == nil
 		gro = unix.SetsockoptInt(int(fd), unix.IPPROTO_UDP, udpGRO, 1) == nil
+		if peer, peerErr := unix.Getpeername(int(fd)); peerErr == nil && peer != nil {
+			connected = true
+		}
 	})
 	if err != nil {
 		return nil
 	}
 	c.gso = gso
 	c.gro = gro
+	c.connected = connected
 	return c
 }
 
@@ -275,9 +280,13 @@ func (c *batchedConn) writeSegments(packets []Packet) error {
 }
 
 func (c *batchedConn) send(data []byte, addr net.Addr, segmentSize int) error {
-	sockaddr, err := c.sockaddrFor(addr)
-	if err != nil {
-		return err
+	var sockaddr unix.Sockaddr
+	if !c.connected {
+		var err error
+		sockaddr, err = c.sockaddrFor(addr)
+		if err != nil {
+			return err
+		}
 	}
 	oob := c.cmsg[:0]
 	if segmentSize > 0 && len(data) > segmentSize {
