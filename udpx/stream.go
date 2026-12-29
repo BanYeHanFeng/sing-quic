@@ -14,11 +14,13 @@ type streamConn struct {
 }
 
 func (c *streamConn) Read(p []byte) (n int, err error) {
-	return c.stream.Read(p)
+	n, err = c.stream.Read(p)
+	return n, normalizeCloseError(err)
 }
 
 func (c *streamConn) Write(p []byte) (n int, err error) {
-	return c.stream.Write(p)
+	n, err = c.stream.Write(p)
+	return n, normalizeCloseError(err)
 }
 
 func (c *streamConn) CloseWrite() error {

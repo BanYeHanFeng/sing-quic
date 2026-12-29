@@ -136,7 +136,7 @@ func (c *channelConn) write(destination M.Socksaddr, payload []byte) error {
 	err = c.session.conn.SendDatagram(message.Bytes())
 	message.Release()
 	if err != nil {
-		return E.Cause(err, "send message")
+		return normalizeCloseError(E.Cause(err, "send message"))
 	}
 	return nil
 }

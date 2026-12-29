@@ -457,7 +457,12 @@ func TestPTOBackoffAndProbeSilence(t *testing.T) {
 	for probes := 1; probes <= maxProbeBackoff+2; probes++ {
 		c.probes = probes
 		c.probeSince = now
-		want := now.Add(pto << min(probes, maxProbeBackoff))
+		var want time.Time
+		if probes <= maxProbeBackoff {
+			want = now.Add(pto << probes)
+		} else {
+			want = now.Add((pto << maxProbeBackoff) * time.Duration(probes-maxProbeBackoff+1))
+		}
 		limit := c.probeSince.Add(c.probeSilence())
 		if limit.Before(want) {
 			want = limit
@@ -505,6 +510,31 @@ func TestPTOBackoffAndProbeSilence(t *testing.T) {
 
 func unitRemoteAddr() net.Addr {
 	return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3100}
+}
+
+func TestPTODeadlineAdvancesPastMaxBackoff(t *testing.T) {
+	unit := newRecoveryUnit(t, Dependencies{}, Config{})
+	c := unit.conn
+	now := time.Unix(1700000000, 0)
+	c.trackSentPacket(sentMeta{packetNumber: 0, size: 100, ackEliciting: true}, now)
+	c.rtt = rttEstimator{smoothed: time.Millisecond, latest: time.Millisecond, min: time.Millisecond, sampled: true}
+	pto := c.rtt.pto()
+	if pto<<maxProbeBackoff >= c.probeSilence() {
+		t.Fatalf("test path pto %v does not exercise the silence floor", pto)
+	}
+	var previous time.Time
+	for probes := maxProbeBackoff; probes <= maxProbeBackoff+2; probes++ {
+		c.probes = probes
+		c.probeSince = now.Add(time.Millisecond)
+		want := now.Add((pto << maxProbeBackoff) * time.Duration(probes-maxProbeBackoff+1))
+		if got := c.ptoDeadline(); !got.Equal(want) {
+			t.Fatalf("probes %d: deadline %v, want %v", probes, got, want)
+		}
+		if !previous.IsZero() && !want.After(previous) {
+			t.Fatalf("probes %d: deadline did not advance", probes)
+		}
+		previous = want
+	}
 }
 
 func TestPTOProbeDoesNotDeclareLoss(t *testing.T) {

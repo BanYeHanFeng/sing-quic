@@ -192,12 +192,12 @@ func (c *Client) DialConn(ctx context.Context, destination M.Socksaddr) (net.Con
 	}
 	stream, err := current.conn.OpenStream(ctx)
 	if err != nil {
-		return nil, E.Cause(err, "open stream")
+		return nil, normalizeCloseError(E.Cause(err, "open stream"))
 	}
 	err = writeRequest(stream, destination)
 	if err != nil {
 		_ = stream.Close()
-		return nil, err
+		return nil, normalizeCloseError(err)
 	}
 	return &streamConn{stream: stream, destination: destination}, nil
 }
@@ -221,7 +221,11 @@ func (c *Client) ListenPacket(ctx context.Context) (net.PacketConn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return current.openChannel(c.ctx)
+	packetConn, err := current.openChannel(c.ctx)
+	if err != nil {
+		return nil, normalizeCloseError(err)
+	}
+	return packetConn, nil
 }
 
 func (c *Client) Reset() {

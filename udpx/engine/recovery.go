@@ -19,7 +19,7 @@ const (
 	reorderDecayRounds             = 64
 	reorderDecayFloor              = time.Second
 	maxProbeBackoff                = 5
-	minProbeSilence                = time.Second
+	minProbeSilence                = 3 * time.Second
 	initialCongestionWindowPackets = 32
 	maxRTTSampleFactor             = 3
 	maxInFlightPackets             = 16384
@@ -498,7 +498,13 @@ func (c *Conn) ptoDeadline() time.Time {
 	if oldest == nil {
 		return time.Time{}
 	}
-	deadline := oldest.sentAt.Add(c.rtt.pto() << min(c.probes, maxProbeBackoff))
+	pto := c.rtt.pto()
+	var deadline time.Time
+	if c.probes <= maxProbeBackoff {
+		deadline = oldest.sentAt.Add(pto << c.probes)
+	} else {
+		deadline = oldest.sentAt.Add((pto << maxProbeBackoff) * time.Duration(c.probes-maxProbeBackoff+1))
+	}
 	if c.probes > 0 {
 		limit := c.probeSince.Add(c.probeSilence())
 		if limit.Before(deadline) {
